@@ -129,10 +129,11 @@ export async function setLastActiveSchedule(key: ScheduleKey): Promise<void> {
 /**
  * Clear the last active schedule (when user clicks "Change source")
  */
-export async function clearLastActiveSchedule(): Promise<void> {
+export async function clearLastActiveSchedule(): Promise<ScheduleMetadata[]> {
   const library = await loadScheduleLibrary()
   library.lastActiveKey = undefined
   await saveScheduleLibrary(library)
+  return library.schedules
 }
 
 /**

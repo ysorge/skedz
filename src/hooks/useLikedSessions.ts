@@ -1,5 +1,5 @@
-import { useState, useCallback, useEffect } from 'react'
-import { loadUserPreferences, updateLikedSessions } from '../data/userPreferences'
+import { useState, useCallback, useEffect, useLayoutEffect, useMemo, useRef } from 'react'
+import { updateLikedSessions } from '../data/userPreferences'
 import type { ScheduleKey } from '../data/storage'
 import type { Session } from '../data/normalizeSchedule'
 
@@ -7,49 +7,43 @@ import type { Session } from '../data/normalizeSchedule'
  * Custom hook for managing liked/favorited sessions.
  * Persists independently from schedule data to prevent loss on refresh.
  */
-export function useLikedSessions(scheduleKey: ScheduleKey | undefined, sessions: Session[] | null) {
-  const [likedIds, setLikedIds] = useState<Set<string>>(new Set())
+export function useLikedSessions(
+  scheduleKey: ScheduleKey | undefined,
+  sessions: Session[] | null,
+  initialLikedIds?: string[],
+) {
+  const [editedIds, setLikedIds] = useState<Set<string> | null>(null)
+  const likedIds = useMemo(() => editedIds ?? new Set(initialLikedIds), [editedIds, initialLikedIds])
   const [showMyChoicesOnly, setShowMyChoicesOnly] = useState(false)
 
-  // Load liked sessions when schedule key changes
+  // Keep the row handler stable when a single favorite changes.
+  const currentIds = useRef(likedIds)
+  useLayoutEffect(() => {
+    currentIds.current = likedIds
+  }, [likedIds])
+
   useEffect(() => {
-    console.log('[useLikedSessions] scheduleKey changed:', scheduleKey)
-    if (!scheduleKey) {
-      console.log('[useLikedSessions] Clearing liked sessions (no schedule key)')
-      setLikedIds(new Set())
-      setShowMyChoicesOnly(false)
-      return
-    }
-
-    let cancelled = false
-
-    loadUserPreferences(scheduleKey).then(prefs => {
-      if (!cancelled) {
-        console.log('[useLikedSessions] Loaded preferences for key:', scheduleKey, 'liked count:', prefs.likedSessionIds.length)
-        setLikedIds(new Set(prefs.likedSessionIds))
-      }
-    })
-
-    return () => {
-      cancelled = true
-    }
+    setLikedIds(null)
+    setShowMyChoicesOnly(false)
   }, [scheduleKey])
 
   const toggleLike = useCallback(
     async (sessionId: string) => {
       if (!scheduleKey) return
 
-      const nextLiked = new Set(likedIds)
+      const previous = currentIds.current
+      const nextLiked = new Set(previous)
       if (nextLiked.has(sessionId)) {
         nextLiked.delete(sessionId)
       } else {
         nextLiked.add(sessionId)
       }
 
+      currentIds.current = nextLiked
       setLikedIds(nextLiked)
 
       // Auto-disable "My Choices" filter if no liked sessions remain
-      if (nextLiked.size === 0 && showMyChoicesOnly) {
+      if (nextLiked.size === 0) {
         setShowMyChoicesOnly(false)
       }
 
@@ -58,13 +52,13 @@ export function useLikedSessions(scheduleKey: ScheduleKey | undefined, sessions:
       } catch (error) {
         console.error('Failed to save liked sessions:', error)
         // Revert on failure
-        setLikedIds(likedIds)
+        if (currentIds.current === nextLiked) setLikedIds(previous)
       }
     },
-    [scheduleKey, likedIds, showMyChoicesOnly]
+    [scheduleKey]
   )
 
-  const likedSessions = useCallback(() => {
+  const likedSessions = useMemo(() => {
     if (!sessions) return []
     return sessions.filter(s => likedIds.has(s.id)).sort((a, b) => a.start.getTime() - b.start.getTime())
   }, [sessions, likedIds])
@@ -75,7 +69,7 @@ export function useLikedSessions(scheduleKey: ScheduleKey | undefined, sessions:
 
   return {
     likedIds,
-    likedSessions: likedSessions(),
+    likedSessions,
     showMyChoicesOnly,
     toggleLike,
     toggleMyChoicesFilter,

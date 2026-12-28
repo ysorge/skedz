@@ -1,11 +1,15 @@
-import React from 'react'
+import { memo, startTransition, useEffect, useMemo, useState, type CSSProperties } from 'react'
 import type { Session } from '../data/normalizeSchedule'
 import type { ViewMode, TimezoneMode } from '../hooks/useViewParams'
 import { formatDayLabel, getDayKeyInTimeZone } from '../utils/date'
-import { formatAge, formatRange } from '../utils/relativeTime'
-import { isSessionCurrent, isSessionPast, countPastSessions } from '../utils/congressState'
-import HeartIcon from './HeartIcon'
+import { createTimeFormatter, formatAge } from '../utils/relativeTime'
+import { isCongressRunning, isSessionCurrent, isSessionPast, countPastSessions } from '../utils/congressState'
+import SessionRow from './SessionRow'
 import type { ScheduleImportIssue } from '../data/formats/types'
+
+// Group offscreen rows so the browser can skip their layout and paint together.
+const BATCH_SIZE = 30
+const INITIAL_ROWS = 2 * BATCH_SIZE
 
 function groupByDay(sessions: Session[], timeZone?: string): Array<{ dayKey: string; sessions: Session[] }> {
   const map = new Map<string, Session[]>()
@@ -23,60 +27,7 @@ function groupByDay(sessions: Session[], timeZone?: string): Array<{ dayKey: str
   return out
 }
 
-function formatTimeInZone(date: Date, timeZone?: string): string {
-  if (!timeZone) {
-    return date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
-  }
-  try {
-    return new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit', timeZone }).format(date)
-  } catch {
-    return date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
-  }
-}
-
-function formatRangeInZone(start: Date, durationMinutes?: number, timeZone?: string): { from: string; to: string | null } {
-  const from = formatTimeInZone(start, timeZone)
-  if (typeof durationMinutes !== 'number') return { from, to: null }
-  const end = new Date(start.getTime() + durationMinutes * 60_000)
-  const to = formatTimeInZone(end, timeZone)
-  return { from, to }
-}
-
-function TimeBlock(props: {
-  s: Session
-  showTimeRange: boolean
-  showDuration: boolean
-  timezoneMode: TimezoneMode
-  scheduleTimeZoneName?: string
-}) {
-  const zone = props.timezoneMode === 'schedule' ? props.scheduleTimeZoneName : undefined
-  const { from, to } =
-    props.timezoneMode === 'schedule'
-      ? formatRangeInZone(props.s.start, props.s.durationMinutes, zone)
-      : formatRange(props.s.start, props.s.durationMinutes)
-
-  if (!props.showTimeRange) {
-    return (
-      <>
-        {from}
-        {props.showDuration && typeof props.s.durationMinutes === 'number' ? (
-          <div className="mono" style={{ marginTop: 6 }}>{props.s.durationMinutes}m</div>
-        ) : null}
-      </>
-    )
-  }
-
-  return (
-    <>
-      {to ? `${from} - ${to}` : from}
-      {props.showDuration && typeof props.s.durationMinutes === 'number' ? (
-        <div className="mono" style={{ marginTop: 6 }}>{props.s.durationMinutes}m</div>
-      ) : null}
-    </>
-  )
-}
-
-export default function SessionList(props: {
+function SessionList(props: {
   sessions: Session[]
   fetchedAt?: string
   onSelect: (s: Session) => void
@@ -91,18 +42,24 @@ export default function SessionList(props: {
   likedIds: Set<string>
   onToggleLike: (id: string) => void
 
-  congressRunning: boolean
-  congressOver: boolean
+  allSessions: Session[]
   showPastSessions: boolean
   onTogglePastSessions: () => void
 }) {
-  // Don't filter sessions - let CSS handle visibility with transitions
-  // Just determine which sessions should be considered "past"
-  const shouldHidePastSessions = props.congressRunning && !props.congressOver && !props.showPastSessions
+  // Keep the live indicators ticking even when the list props haven't changed.
+  const [, setTick] = useState(0)
+  useEffect(() => {
+    const interval = window.setInterval(() => setTick(tick => tick + 1), 30_000)
+    return () => window.clearInterval(interval)
+  }, [])
 
-  const pastSessionCount = props.congressRunning && !props.congressOver ? countPastSessions(props.sessions) : 0
+  const congressRunning = isCongressRunning(props.allSessions)
+  const shouldHidePastSessions = congressRunning && !props.showPastSessions
+  const pastSessionCount = congressRunning ? countPastSessions(props.sessions) : 0
   const activeTimeZone = props.timezoneMode === 'schedule' ? props.scheduleTimeZoneName : undefined
-  const grouped = groupByDay(props.sessions, activeTimeZone)
+  const grouped = useMemo(() => groupByDay(props.sessions, activeTimeZone), [props.sessions, activeTimeZone])
+  const formatter = useMemo(() => createTimeFormatter(activeTimeZone), [activeTimeZone])
+  const compact = props.viewMode === 'table'
   const age = props.fetchedAt ? formatAge(props.fetchedAt) : null
   const deviceTimeZone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'unknown'
   const tzLabel =
@@ -127,38 +84,48 @@ export default function SessionList(props: {
 
   // First day header is always the first group (for "Hide past sessions" button)
   const firstDayKey = grouped.length > 0 ? grouped[0].dayKey : null
-  const metadataDayKey = props.congressOver || props.showPastSessions
+  const metadataDayKey = !congressRunning || props.showPastSessions
     ? firstDayKey
     : firstActiveDayKey
 
+  // Keep the first viewport responsive when a filter reveals hundreds of rows.
+  const count = props.sessions.length - (shouldHidePastSessions ? pastSessionCount : 0)
+  const [capacity, setCapacity] = useState(INITIAL_ROWS)
+  useEffect(() => {
+    const target = Math.max(INITIAL_ROWS, count)
+    if (capacity === target) return
+    startTransition(() => setCapacity(Math.min(target, capacity + 4 * BATCH_SIZE)))
+  }, [capacity, count])
+
+  function togglePastSessions() {
+    setCapacity(INITIAL_ROWS)
+    props.onTogglePastSessions()
+  }
+
+  let rowsLeft = capacity
   return (
-    <div>
-      <div className="cardHeader" style={{ display: 'none' }}>
-        <div className="titleRow">
-          <span className="pill">{props.viewMode === 'table' ? 'Table' : 'Cards'}</span>
-        </div>
-      </div>
+    <div className="sessionList" data-view={props.viewMode}>
+      {grouped.length === 0 ? (
+        <div style={{ padding: 14 }} className="muted">No sessions match your filters.</div>
+      ) : null}
 
-      <div className="cardBody" style={{ padding: 0 }}>
-        {grouped.length === 0 ? (
-          <div style={{ padding: 14 }} className="muted">No sessions match your filters.</div>
-        ) : null}
+      {grouped.map(g => {
+        if (!rowsLeft) return null
+        const visible = shouldHidePastSessions ? g.sessions.filter(s => !isSessionPast(s)) : g.sessions
+        if (!visible.length && g.dayKey !== metadataDayKey) return null
+        const limit = Math.min(rowsLeft, visible.length)
+        rowsLeft -= limit
+        const batches = []
+        for (let i = 0; i < limit; i += BATCH_SIZE) {
+          batches.push(visible.slice(i, Math.min(i + BATCH_SIZE, limit)))
+        }
 
-        {grouped.map(g => {
-          // Check if all sessions in this day are past
-          const allSessionsPast = shouldHidePastSessions && g.sessions.every(s => isSessionPast(s))
-          
-          // Skip rendering this day header if all sessions are past and we're hiding past sessions
-          if (allSessionsPast) {
-            return null
-          }
-          
-          return (
+        return (
           <div key={g.dayKey} className="daySection">
             <div className="dayHeader">
               <div className="dayHeaderTitle">{formatDayLabel(g.dayKey)} &ndash; {g.sessions.length} sessions</div>
             </div>
-            
+
             {/* After the event, metadata returns to the first day. During the
                 event it follows the first visible active day. */}
             {g.dayKey === metadataDayKey && (
@@ -186,7 +153,7 @@ export default function SessionList(props: {
                 ) : null}
                 {pastSessionCount > 0 && (
                   <div style={{ display: 'flex', justifyContent: 'center', padding: '8px 14px 14px' }}>
-                    <button className="btn" onClick={props.onTogglePastSessions}>
+                    <button className="btn" onClick={togglePastSessions}>
                       {props.showPastSessions ? 'Hide' : 'Show'} past sessions ({pastSessionCount})
                     </button>
                   </div>
@@ -194,128 +161,35 @@ export default function SessionList(props: {
               </>
             )}
 
-            {g.sessions.map(s => {
-              const liked = props.likedIds.has(s.id)
-              const isCurrent = isSessionCurrent(s)
-              const isPast = isSessionPast(s)
-              
-              // Determine class names for session state
-              const isHidden = shouldHidePastSessions && isPast
-              const baseClass = props.viewMode === 'table' ? 'sessionRowTable' : 'sessionRowCard'
-              const sessionClasses = [
-                baseClass,
-                isPast && props.showPastSessions ? 'sessionPast' : '',
-                isHidden ? 'sessionHidden' : ''
-              ].filter(Boolean).join(' ')
-
-              if (props.viewMode === 'table') {
-                const zone = props.timezoneMode === 'schedule' ? props.scheduleTimeZoneName : undefined
-                const { from, to } =
-                  props.timezoneMode === 'schedule'
-                    ? formatRangeInZone(s.start, s.durationMinutes, zone)
-                    : formatRange(s.start, s.durationMinutes)
-
-                return (
-                  <div
+            {batches.map(batch => (
+              <div
+                key={batch[0].id}
+                className="sessionBatch"
+                style={{ '--rows': batch.length } as CSSProperties}
+              >
+                {batch.map(s => (
+                  <SessionRow
                     key={s.id}
-                    className={sessionClasses}
-                    onClick={() => props.onSelect(s)}
-                    role="button"
-                    tabIndex={0}
-                    title="Open details"
-                  >
-                    <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-                      {props.congressRunning && (
-                        <div className="liveIndicatorColumn">
-                          {isCurrent && <div className="liveIndicator" title="Session is live now" />}
-                        </div>
-                      )}
-                      <div className="time">
-                        {from}
-                        {to && (
-                          <>
-                            <span className="timeRangeSeparator">-</span>
-                            <span className="timeRangeEnd">{to}</span>
-                          </>
-                        )}
-                      </div>
-                    </div>
-                    <div className="sessionMain">
-                      <div className="sessionTitle">{s.title}</div>
-                    </div>
-                    <div className="sessionRight">
-                      <button
-                        className={`iconBtn${liked ? ' iconBtnActive' : ''}`}
-                        onClick={(e) => { e.stopPropagation(); props.onToggleLike(s.id) }}
-                        aria-label={liked ? 'Unlike session' : 'Like session'}
-                        title={liked ? 'Unlike' : 'Like'}
-                      >
-                        <HeartIcon filled={liked} />
-                      </button>
-                    </div>
-                  </div>
-                )
-              }
-
-              // card view 
-              return (
-                <div
-                  key={s.id}
-                  className={sessionClasses}
-                  onClick={() => props.onSelect(s)}
-                  role="button"
-                  tabIndex={0}
-                  title="Open details"
-                >
-                  <div style={{ display: 'flex', gap: 8, alignItems: 'flex-start' }}>
-                    {props.congressRunning && (
-                      <div className="liveIndicatorColumn">
-                        {isCurrent && <div className="liveIndicator" title="Session is live now" />}
-                      </div>
-                    )}
-                    <div className="mono">
-                      <TimeBlock
-                        s={s}
-                        showTimeRange={props.showTimeRange}
-                        showDuration={props.showDuration}
-                        timezoneMode={props.timezoneMode}
-                        scheduleTimeZoneName={props.scheduleTimeZoneName}
-                      />
-                    </div>
-                  </div>
-
-                  <div className="sessionMain">
-                    <div className="sessionTitle">{s.title}</div>
-                    <div className="sessionMeta">
-                      {s.track ? <span className="pill">{s.track}</span> : null}
-                      {s.room ? <span className="pill">{s.room}</span> : null}
-                      {s.type ? <span className="pill">{s.type}</span> : null}
-                      {s.language ? <span className="pill">{s.language}</span> : null}
-                    </div>
-                    {s.speakers?.length ? (
-                      <div className="muted" style={{ marginTop: 8 }}>
-                        <strong>Speakers:</strong> {s.speakers.join(', ')}
-                      </div>
-                    ) : null}
-                  </div>
-
-                  <div className="sessionRight">
-                    <button
-                      className={`iconBtn${liked ? ' iconBtnActive' : ''}`}
-                      onClick={(e) => { e.stopPropagation(); props.onToggleLike(s.id) }}
-                      aria-label={liked ? 'Unlike session' : 'Like session'}
-                      title={liked ? 'Unlike' : 'Like'}
-                    >
-                      <HeartIcon filled={liked} />
-                    </button>
-                  </div>
-                </div>
-              )
-            })}
+                    session={s}
+                    formatter={formatter}
+                    compact={compact}
+                    showTimeRange={props.showTimeRange}
+                    showDuration={props.showDuration}
+                    congressRunning={congressRunning}
+                    isCurrent={isSessionCurrent(s)}
+                    isPast={isSessionPast(s)}
+                    liked={props.likedIds.has(s.id)}
+                    onSelect={props.onSelect}
+                    onToggleLike={props.onToggleLike}
+                  />
+                ))}
+              </div>
+            ))}
           </div>
-          )
-        })}
-      </div>
+        )
+      })}
     </div>
   )
 }
+
+export default memo(SessionList)

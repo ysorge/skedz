@@ -40,8 +40,9 @@ let activeReminders: Array<{
 
 // Listen for messages from the app
 self.addEventListener('message', (event) => {
+  // Apply a waiting update after confirmation or a manual reload.
   if (event.data?.type === 'SKIP_WAITING') {
-    self.skipWaiting()
+    event.waitUntil(self.skipWaiting())
     return
   }
 

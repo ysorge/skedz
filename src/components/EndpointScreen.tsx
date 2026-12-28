@@ -1,12 +1,14 @@
-import React, { useMemo, useState, useRef, useEffect, useCallback } from 'react'
+import { Fragment, useMemo, useState, useRef, useEffect } from 'react'
 import type { Session } from '../data/normalizeSchedule'
 import { fetchAndParseSchedule } from '../data/fetchSchedule'
-import { parseSchedule, formatRegistry } from '../data/formats/registry'
+import { formatRegistry } from '../data/formats/registry'
+import { parseInBackground } from '../data/formats/parseInBackground'
 import type { ScheduleFormat, ScheduleImportIssue } from '../data/formats/types'
 import { canonicalScheduleToAppFormat } from '../data/formatConverter'
-import { loadSchedule } from '../data/storage'
+import type { ScheduleKey } from '../data/storage'
+import type { ScheduleMetadata } from '../data/scheduleLibrary'
 import ScheduleLibrary from './ScheduleLibrary'
-import { showNotification } from '../utils/showNotification'
+import Modal from './Modal'
 import { generateTitle, getBestTitle } from '../utils/titleGenerator'
 import {
   buildImportFilter,
@@ -20,16 +22,23 @@ import {
 import { IMPORT_TITLE_PARAM_ENABLED, IMPORT_DATERANGE_PARAM_ENABLED } from '../utils/featureFlags'
 import { getEventCountries } from '../utils/eventTimeZones'
 
-async function readFileAsText(file: File): Promise<string> {
-  return await new Promise((resolve, reject) => {
-    const reader = new FileReader()
-    reader.onload = () => resolve(String(reader.result ?? ''))
-    reader.onerror = () => reject(reader.error ?? new Error('Failed to read file'))
-    reader.readAsText(file)
-  })
+const APP_VERSION = import.meta.env.VITE_APP_VERSION || '0.1.0'
+const REPOSITORY_URL = 'https://github.com/ysorge/skedz'
+
+const EXAMPLE_URLS = {
+  JSON: 'https://api.events.ccc.de/congress/2025/schedule.json',
+  XML: 'https://fosdem.org/2026/schedule/xml',
+  XCal: 'https://pretalx.com/juliacon-2025/schedule/export/schedule.xcal',
 }
 
-const ANIMATED_DIALOG_EXIT_DURATION_MS = 140
+function ImportError({ message }: { message: string }) {
+  const ref = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    ref.current?.focus()
+  }, [message])
+
+  return <div ref={ref} role="alert" tabIndex={-1} className="error">{message}</div>
+}
 
 type PendingScheduleImport = {
   endpointUrl?: string
@@ -42,56 +51,6 @@ type PendingScheduleImport = {
   rawEnd?: string
 }
 
-function useAnimatedDialog(
-  isOpen: boolean,
-  onCancel: () => void,
-  initialFocusRef?: { readonly current: HTMLElement | null }
-) {
-  const ref = useRef<HTMLDialogElement | null>(null)
-
-  useEffect(() => {
-    const dialog = ref.current
-    if (!dialog) return
-
-    let openAnimationFrame: number | undefined
-    let closeTimer: number | undefined
-
-    if (isOpen) {
-      if (!dialog.open) dialog.showModal()
-      // showModal() focuses the first focusable child by default. Override that
-      // choice when the dialog has a more useful primary input.
-      initialFocusRef?.current?.focus({ preventScroll: true })
-      dialog.classList.remove('is-closing')
-      openAnimationFrame = window.requestAnimationFrame(() => {
-        dialog.classList.add('is-visible')
-      })
-    } else if (dialog.open) {
-      dialog.classList.remove('is-visible')
-      dialog.classList.add('is-closing')
-      const closeDelay = window.matchMedia('(prefers-reduced-motion: reduce)').matches
-        ? 0
-        : ANIMATED_DIALOG_EXIT_DURATION_MS
-      closeTimer = window.setTimeout(() => {
-        if (dialog.open) dialog.close()
-        dialog.classList.remove('is-closing')
-      }, closeDelay)
-    }
-
-    const handleCancel = (event: Event) => {
-      event.preventDefault()
-      onCancel()
-    }
-    dialog.addEventListener('cancel', handleCancel)
-    return () => {
-      if (openAnimationFrame !== undefined) window.cancelAnimationFrame(openAnimationFrame)
-      if (closeTimer !== undefined) window.clearTimeout(closeTimer)
-      dialog.removeEventListener('cancel', handleCancel)
-    }
-  }, [initialFocusRef, isOpen, onCancel])
-
-  return ref
-}
-
 /** Activates a waiting service worker update if there is one, then reloads. */
 async function reloadApp() {
   const waiting = (await navigator.serviceWorker?.getRegistration())?.waiting
@@ -101,17 +60,6 @@ async function reloadApp() {
   }
   navigator.serviceWorker.addEventListener('controllerchange', () => window.location.reload(), { once: true })
   waiting.postMessage({ type: 'SKIP_WAITING' })
-}
-
-function isDialogBackdropClick(event: React.MouseEvent<HTMLDialogElement>): boolean {
-  // Firefox may report native <select> popup clicks outside the dialog.
-  if (event.target !== event.currentTarget) return false
-
-  const rect = event.currentTarget.getBoundingClientRect()
-  return event.clientX < rect.left
-    || event.clientX > rect.right
-    || event.clientY < rect.top
-    || event.clientY > rect.bottom
 }
 
 function getSupportedTimeZones(): string[] {
@@ -130,13 +78,14 @@ function formatTimeZoneChoice(timeZone: string): string {
 
 
 export default function EndpointScreen(props: {
-  initialUrl?: string
+  initialSchedules: ScheduleMetadata[]
   prefillUrl?: string | null
   prefillTitle?: string
   prefillImportOptions?: ImportDateOptions
   showInstallButton?: boolean
   onInstall?: () => void
   onImportRequestDismissed?: () => void
+  onOpenSchedule: (key: ScheduleKey) => Promise<void>
   onLoaded: (data: {
     endpointUrl?: string
     sourceLabel?: string
@@ -149,32 +98,30 @@ export default function EndpointScreen(props: {
     importIssues?: ScheduleImportIssue[]
   }) => void | Promise<void>
 }) {
-  const [url, setUrl] = useState('')
-  const [format, setFormat] = useState<ScheduleFormat | ''>('')
+  const [url, setUrl] = useState(props.prefillUrl ?? '')
+  const [format, setFormat] = useState<ScheduleFormat | ''>(() =>
+    props.prefillUrl ? formatRegistry.detectFormatFromUrl(props.prefillUrl) ?? '' : ''
+  )
   const [busy, setBusy] = useState(false)
+  const [openingKey, setOpeningKey] = useState<ScheduleKey | null>(null)
   const [error, setError] = useState<string | null>(null)
-  const [showUrlModal, setShowUrlModal] = useState(false)
-  const [showAboutModal, setShowAboutModal] = useState(false)
-  const [showFileModal, setShowFileModal] = useState(false)
+  const [dialog, setDialog] = useState<'url' | 'file' | 'timezone' | 'about' | null>(props.prefillUrl ? 'url' : null)
+  const fileInput = useRef<HTMLInputElement>(null)
   const [selectedFile, setSelectedFile] = useState<File | null>(null)
-  const [fileFormat, setFileFormat] = useState<ScheduleFormat | ''>('')
-  const fileDialogRef = useRef<HTMLDialogElement | null>(null)
-  const [prefillHandled, setPrefillHandled] = useState(false)
-  const [titleOverride, setTitleOverride] = useState('')
-  const [startDate, setStartDate] = useState('')
-  const [endDate, setEndDate] = useState('')
-  const [timeZone, setTimeZone] = useState('')
+  const [titleOverride, setTitleOverride] = useState(props.prefillTitle ?? '')
+  const [startDate, setStartDate] = useState(props.prefillImportOptions?.start ?? '')
+  const [endDate, setEndDate] = useState(props.prefillImportOptions?.end ?? '')
+  const [timeZone, setTimeZone] = useState(props.prefillImportOptions?.timeZone ?? '')
   const [advancedImportOptionsOpen, setAdvancedImportOptionsOpen] = useState(false)
-  const [showTimeZoneModal, setShowTimeZoneModal] = useState(false)
   const [timeZoneSelection, setTimeZoneSelection] = useState('')
   const [eventCountryCode, setEventCountryCode] = useState('')
-  const [timeZoneError, setTimeZoneError] = useState<string | null>(null)
   const [pendingImport, setPendingImport] = useState<PendingScheduleImport | null>(null)
   const importOptionsEnabled = IMPORT_TITLE_PARAM_ENABLED || IMPORT_DATERANGE_PARAM_ENABLED
-  const supportedTimeZones = useMemo(getSupportedTimeZones, [])
+  const needsTimeZones = dialog === 'timezone' || advancedImportOptionsOpen
+  const supportedTimeZones = useMemo(() => needsTimeZones ? getSupportedTimeZones() : [], [needsTimeZones])
   const eventCountries = useMemo(
-    () => showTimeZoneModal ? getEventCountries() : [],
-    [showTimeZoneModal]
+    () => dialog === 'timezone' ? getEventCountries() : [],
+    [dialog]
   )
   const selectedEventCountry = useMemo(
     () => eventCountries.find(country => country.code === eventCountryCode),
@@ -185,7 +132,14 @@ export default function EndpointScreen(props: {
     []
   )
 
-  const resetUrlImportFields = useCallback(() => {
+  function closeImport() {
+    setDialog(null)
+    setSelectedFile(null)
+    setError(null)
+
+    setTimeZoneSelection('')
+    setEventCountryCode('')
+    setPendingImport(null)
     setUrl('')
     setFormat('')
     setTitleOverride('')
@@ -193,102 +147,26 @@ export default function EndpointScreen(props: {
     setEndDate('')
     setTimeZone('')
     setAdvancedImportOptionsOpen(false)
-    setError(null)
-  }, [])
-
-  const closeUrlModal = useCallback(() => {
-    setShowUrlModal(false)
-    resetUrlImportFields()
-    props.onImportRequestDismissed?.()
-  }, [props.onImportRequestDismissed, resetUrlImportFields])
-
-  const cancelTimeZoneModal = useCallback(() => {
-    setShowTimeZoneModal(false)
-    setTimeZoneSelection('')
-    setEventCountryCode('')
-    setTimeZoneError(null)
-    setPendingImport(null)
-    setSelectedFile(null)
-    setFileFormat('')
-    resetUrlImportFields()
-    props.onImportRequestDismissed?.()
-  }, [props.onImportRequestDismissed, resetUrlImportFields])
-
-  const urlInputRef = useRef<HTMLInputElement | null>(null)
-  const dialogRef = useAnimatedDialog(showUrlModal, closeUrlModal, urlInputRef)
-  const timeZoneDialogRef = useAnimatedDialog(showTimeZoneModal, cancelTimeZoneModal)
-  const closeAboutModal = useCallback(() => setShowAboutModal(false), [])
-  const aboutDialogRef = useAnimatedDialog(showAboutModal, closeAboutModal)
-
-  // Handle prefillUrl (and optional title/date-range) from URL parameters
-  useEffect(() => {
-    if (props.prefillUrl && !prefillHandled) {
-      setUrl(props.prefillUrl)
-      if (props.prefillTitle) setTitleOverride(props.prefillTitle)
-      if (props.prefillImportOptions?.start) setStartDate(props.prefillImportOptions.start)
-      if (props.prefillImportOptions?.end) setEndDate(props.prefillImportOptions.end)
-      if (props.prefillImportOptions?.timeZone) setTimeZone(props.prefillImportOptions.timeZone)
-      setAdvancedImportOptionsOpen(false)
-      setShowUrlModal(true)
-      setPrefillHandled(true)
-    }
-  }, [props.prefillUrl, props.prefillTitle, props.prefillImportOptions, prefillHandled])
+    if (dialog !== 'file') props.onImportRequestDismissed?.()
+  }
 
   const allFormats = useMemo(() => formatRegistry.getAllFormats(), [])
 
-  // Auto-detect format from URL
-  useEffect(() => {
-    if (!url.trim()) {
-      setFormat('')
-      return
-    }
-    
-    const detected = formatRegistry.detectFormatFromUrl(url)
-    if (detected) {
-      setFormat(detected)
-    } else {
-      setFormat('')
-    }
-  }, [url])
-
-  useEffect(() => {
-    const dlg = fileDialogRef.current
-    if (!dlg) return
-    if (showFileModal) {
-      if (!dlg.open) dlg.showModal()
-    } else {
-      if (dlg.open) dlg.close()
-    }
-
-    const onCancel = (e: Event) => {
-      e.preventDefault()
-      setShowFileModal(false)
-      setSelectedFile(null)
-      setFileFormat('')
-      setError(null)
-    }
-    dlg.addEventListener('cancel', onCancel)
-    return () => dlg.removeEventListener('cancel', onCancel)
-  }, [showFileModal])
+  function changeUrl(value: string) {
+    setUrl(value)
+    setFormat(formatRegistry.detectFormatFromUrl(value) ?? '')
+  }
 
   const hint = useMemo(() => {
     if (!url.trim()) return ''
     try { new URL(url); return null } catch { return 'Please enter a valid URL.' }
   }, [url])
 
-  function handleUrlDialogClick(e: React.MouseEvent<HTMLDialogElement>) {
-    if (isDialogBackdropClick(e)) closeUrlModal()
-  }
-
-  function handleTimeZoneDialogClick(e: React.MouseEvent<HTMLDialogElement>) {
-    if (isDialogBackdropClick(e)) cancelTimeZoneModal()
-  }
-
   function selectEventCountry(code: string) {
     setEventCountryCode(code)
     const country = eventCountries.find(entry => entry.code === code)
     setTimeZoneSelection(country?.timeZones.length === 1 ? country.timeZones[0] : '')
-    setTimeZoneError(null)
+    setError(null)
   }
 
   async function finishScheduleImport(
@@ -298,7 +176,7 @@ export default function EndpointScreen(props: {
     preParseResult?: ReturnType<typeof canonicalScheduleToAppFormat>
   ) {
     const parsed = preParseResult ?? canonicalScheduleToAppFormat(
-      await parseSchedule(pending.sourceContent, pending.sourceFormat, { timeZone: resolvedTimeZone })
+      await parseInBackground(pending.sourceContent, pending.sourceFormat, { timeZone: resolvedTimeZone })
     )
     if (parsed.sessions.length === 0) {
       const detail = parsed.importIssues[0]?.message
@@ -322,11 +200,10 @@ export default function EndpointScreen(props: {
       importFilter,
       importIssues: parsed.importIssues,
     })
-    setPendingImport(null)
+    // Keep the dialog busy until React replaces the home screen with the schedule.
   }
 
   async function loadFromUrl() {
-    setShowUrlModal(false)
     setBusy(true)
     setError(null)
     try {
@@ -366,14 +243,14 @@ export default function EndpointScreen(props: {
         setPendingImport(pending)
         setTimeZoneSelection('')
         setEventCountryCode('')
-        setTimeZoneError(null)
-        setShowTimeZoneModal(true)
+        setDialog('timezone')
+        setBusy(false)
         return
       }
 
       await finishScheduleImport(pending, resolvedTimeZone, true, out)
-    } catch (e: any) {
-      const errorMsg = String(e?.message ?? e)
+    } catch (e) {
+      const errorMsg = e instanceof Error ? e.message : String(e)
       // Detect CORS errors and provide helpful guidance
       if (errorMsg.includes('Failed to fetch') || errorMsg.includes('CORS') || errorMsg.includes('NetworkError')) {
         setError(
@@ -383,62 +260,43 @@ export default function EndpointScreen(props: {
       } else {
         setError(errorMsg)
       }
-      setShowUrlModal(true)
-    } finally {
       setBusy(false)
     }
   }
 
-  async function continueWithSelectedTimeZone() {
+  async function continueWithTimeZone(zone: string) {
     if (!pendingImport) return
-    const selectedTimeZone = canonicalizeTimeZone(timeZoneSelection)
+    const selectedTimeZone = canonicalizeTimeZone(zone)
     if (!selectedTimeZone) {
-      setTimeZoneError('Enter a valid IANA time zone, for example Europe/Copenhagen.')
+      setError('Enter a valid IANA time zone, for example Europe/Copenhagen.')
       return
     }
 
     setBusy(true)
-    setTimeZoneError(null)
+    setError(null)
     try {
       await finishScheduleImport(pendingImport, selectedTimeZone)
-      setShowTimeZoneModal(false)
-    } catch (e: any) {
-      setTimeZoneError(String(e?.message ?? e))
-    } finally {
-      setBusy(false)
-    }
-  }
-
-  async function continueWithDeviceTimeZone() {
-    if (!pendingImport) return
-    setBusy(true)
-    setTimeZoneError(null)
-    try {
-      await finishScheduleImport(pendingImport, deviceTimeZone)
-      setShowTimeZoneModal(false)
-    } catch (e: any) {
-      setTimeZoneError(String(e?.message ?? e))
-    } finally {
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e))
       setBusy(false)
     }
   }
 
   async function loadFromFile(file: File) {
-    setShowFileModal(false)
     setBusy(true)
     setError(null)
     try {
-      const text = await readFileAsText(file)
+      const text = await file.text()
       
       // Use selected format or auto-detect
-      const formatToUse = fileFormat
+      const formatToUse = format
         || formatRegistry.detectFormatFromExtension(file.name)
         || formatRegistry.detectFormatFromContent(text)
       if (!formatToUse) {
         throw new Error('Could not detect schedule format. Please specify format explicitly.')
       }
       
-      const canonical = await parseSchedule(text, formatToUse)
+      const canonical = await parseInBackground(text, formatToUse)
       const out = canonicalScheduleToAppFormat(canonical)
       if (out.sessions.length === 0) {
         throw new Error('Schedule loaded, but no sessions were found (unexpected format or empty schedule).')
@@ -462,17 +320,15 @@ export default function EndpointScreen(props: {
         setPendingImport(pending)
         setTimeZoneSelection('')
         setEventCountryCode('')
-        setTimeZoneError(null)
-        setShowTimeZoneModal(true)
+        setDialog('timezone')
+        setBusy(false)
         return
       }
 
       await finishScheduleImport(pending, scheduleTimeZone, true, out)
-    } catch (e: any) {
-      const errorMsg = String(e?.message ?? e)
+    } catch (e) {
+      const errorMsg = e instanceof Error ? e.message : String(e)
       setError(errorMsg)
-      setShowFileModal(true) // Show modal again with error
-    } finally {
       setBusy(false)
     }
   }
@@ -480,76 +336,67 @@ export default function EndpointScreen(props: {
   function handleFileSelect(file: File) {
     setSelectedFile(file)
     // Auto-detect format from filename
-    const detected = formatRegistry.detectFormatFromExtension(file.name)
-    setFileFormat(detected || '')
+    setFormat(formatRegistry.detectFormatFromExtension(file.name) ?? '')
     setError(null)
-    setShowFileModal(true)
+    setDialog('file')
   }
 
-  async function loadFromLibrary(key: string) {
-    setBusy(true)
+  async function loadFromLibrary(key: ScheduleKey) {
+    if (openingKey !== null) return
+    setOpeningKey(key)
     setError(null)
     try {
-      const stored = await loadSchedule(key)
-      if (!stored || !stored.sessions?.length) {
-        throw new Error('Schedule not found or empty')
-      }
-      
-      const fetchedAt = stored.fetchedAt
-      props.onLoaded({
-        endpointUrl: stored.endpointUrl,
-        sourceLabel: stored.sourceLabel,
-        conferenceTitle: stored.conferenceTitle,
-        conferenceTimeZoneName: stored.conferenceTimeZoneName,
-        sessions: stored.sessions.map(s => ({ ...s, start: new Date(s.start) })),
-        fetchedAt,
-        autoReloadMinutes: stored.autoReloadMinutes,
-        importFilter: stored.importFilter,
-        importIssues: stored.importIssues,
-      })
-    } catch (e: any) {
-      setError(String(e?.message ?? e))
-    } finally {
-      setBusy(false)
+      // On success the library stays busy until React commits the schedule view.
+      await props.onOpenSchedule(key)
+    } catch (e) {
+      setOpeningKey(null)
+      setError(e instanceof Error ? e.message : String(e))
     }
   }
 
+  const formatField = (
+    <div className="field">
+      <label htmlFor="import-format">Format</label>
+      <select
+        id="import-format"
+        data-initial-focus={dialog === 'file' || undefined}
+        value={format}
+        onChange={event => setFormat(event.target.value as ScheduleFormat | '')}
+      >
+        <option value="">Auto-detect</option>
+        {allFormats.map(fmt => <option key={fmt.id} value={fmt.id}>{fmt.label}</option>)}
+      </select>
+    </div>
+  )
+
+  const loadButton = (
+    <button
+      type="submit"
+      className="btn btnPrimary"
+      disabled={busy || (dialog === 'url' ? !url.trim() || Boolean(hint) : !selectedFile)}
+    >
+      {busy ? 'Loading…' : 'Load schedule'}
+    </button>
+  )
+
   return (
     <>
-      {busy && (
-        <div className="loadingOverlay">
-          <div className="loadingContent">
-            <div className="loadingText">Loading schedule</div>
-            <div className="loadingDots">
-              <span></span>
-              <span></span>
-              <span></span>
-            </div>
-          </div>
-        </div>
-      )}
-
-      <div
+      <button
+        type="button"
         className="navBar navBarLogo"
-        role="button"
-        tabIndex={0}
+        aria-label="About Skedz"
         aria-haspopup="dialog"
-        onClick={() => setShowAboutModal(true)}
-        onKeyDown={e => {
-          if (e.key === 'Enter' || e.key === ' ') {
-            e.preventDefault()
-            setShowAboutModal(true)
-          }
-        }}
+        onClick={() => setDialog('about')}
+        disabled={openingKey !== null}
       >
         <picture>
           <source srcSet="/pwa-icons/logo-dark.svg" media="(prefers-color-scheme: dark)" />
-          <img src="/pwa-icons/logo-bright.svg" alt="Skedz logo" width="32" height="32" />
+          <img src="/pwa-icons/logo-bright.svg" alt="" width="32" height="32" />
         </picture>
         <span>Skedz</span>
-      </div>
+      </button>
 
-      <div className="container">
+      <div className="container homeScreen">
 
         <div className="card">
           <div className="cardHeader">
@@ -560,34 +407,43 @@ export default function EndpointScreen(props: {
           </div>
 
           <div className="cardBody" style={{ display: 'flex', justifyContent: 'center', gap: 10, flexWrap: 'wrap' }}>
-            <button className="btn" onClick={() => setShowUrlModal(true)} disabled={busy}>
+            <button
+              type="button"
+              className="btn"
+              aria-haspopup="dialog"
+              onClick={() => {
+                setError(null)
+                setDialog('url')
+              }}
+              disabled={busy || openingKey !== null}
+            >
               Load from URL
             </button>
 
-            <label className="btn" style={{ cursor: busy ? 'not-allowed' : 'pointer' }}>
+            <button type="button" className="btn" onClick={() => fileInput.current?.click()} disabled={busy || openingKey !== null}>
               Import file
-              <input
-                type="file"
-                accept=".json,.xml,.xcal,.xcs,.ical,.ics"
-                style={{ display: 'none' }}
-                disabled={busy}
-                onChange={e => {
-                  const f = e.target.files?.[0]
-                  if (f) handleFileSelect(f)
-                  e.currentTarget.value = ''
-                }}
-              />
-            </label>
+            </button>
+            <input
+              ref={fileInput}
+              type="file"
+              accept=".json,.xml,.xcal,.xcs,.ical,.ics"
+              hidden
+              onChange={event => {
+                const file = event.target.files?.[0]
+                if (file) handleFileSelect(file)
+                event.target.value = ''
+              }}
+            />
           </div>
         </div>
 
-        <ScheduleLibrary onSelectSchedule={loadFromLibrary} />
+        {!dialog && error && <ImportError message={error} />}
+        <ScheduleLibrary initialSchedules={props.initialSchedules} openingKey={openingKey} onSelectSchedule={loadFromLibrary} />
 
-              
         {props.showInstallButton && (
           <div className="card" style={{ marginTop: '16px' }}>
             <div className="cardBody" style={{ textAlign: 'center' }}>
-              <button className="btn btnInstallApp" onClick={props.onInstall}>
+              <button className="btn btnPrimary" onClick={props.onInstall} disabled={openingKey !== null}>
                 Install App
               </button>
             </div>
@@ -595,92 +451,67 @@ export default function EndpointScreen(props: {
         )}
 
 
-        <div style={{ textAlign: 'center', marginTop: '24px', paddingBottom: '20px' }}>
-          <div className="muted" style={{ fontSize: '12px' }}>
-            <a href="https://github.com/ysorge/skedz">Version {import.meta.env.VITE_APP_VERSION || '0.1.0'}</a>
-            {' · '}
-            <a href="#" onClick={e => { e.preventDefault(); reloadApp() }}>Reload</a>
-          </div>
-        </div>
+        <footer className="homeFooter muted">
+          <a href={REPOSITORY_URL}>Version {APP_VERSION}</a>
+          {' · '}
+          <a
+            href={window.location.href}
+            onClick={event => {
+              if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return
+              event.preventDefault()
+              void reloadApp()
+            }}
+          >
+            Reload
+          </a>
+        </footer>
       </div>
 
-      <dialog
-        ref={aboutDialogRef}
-        className="animatedDialog aboutDialog"
-        onClick={e => { if (isDialogBackdropClick(e)) closeAboutModal() }}
-        aria-labelledby="about-dialog-title"
-        aria-modal="true"
-      >
-        <div className="modalHeader">
-          <h3 id="about-dialog-title">About Skedz</h3>
-          <button style={{ border: '0px solid transparent', fontSize: '20px', paddingTop: '2px', paddingRight: '2px', fontWeight: 'bold' }} className="btn btnClose" onClick={closeAboutModal}>×</button>
-        </div>
-        <div className="modalBody">
-          <p style={{ marginTop: 0 }}>
-            Skedz is an offline-first app for congress and conference schedules.
-            Create your personal schedule and get reminders, even without a connection.
-          </p>
-          <p>
-            Website: <a href="https://skedz.org" target="_blank" rel="noopener noreferrer">skedz.org</a><br />
-            Source code: <a href="https://github.com/ysorge/skedz" target="_blank" rel="noopener noreferrer">GitHub repository</a>
-          </p>
-          <p style={{ marginBottom: 0 }}>
-            Version: {import.meta.env.VITE_APP_VERSION || '0.1.0'}
-          </p>
-        </div>
-        <div className="modalFooter" style={{ padding: '1rem', display: 'flex', gap: '10px', justifyContent: 'flex-end' }}>
-          <button className="btn" onClick={closeAboutModal}>
-            Close
-          </button>
-        </div>
-      </dialog>
+      {dialog === 'about' && (
+        <Modal title="About Skedz" onClose={() => setDialog(null)}>
+          <div className="modalContent prose">
+            <p>
+              Skedz is an offline-first app for congress and conference schedules.
+              Create your personal schedule and get reminders, even without a connection.
+            </p>
+            <p>
+              Website: <a href="https://skedz.org" target="_blank" rel="noopener noreferrer">skedz.org</a><br />
+              Source code: <a href={REPOSITORY_URL} target="_blank" rel="noopener noreferrer">GitHub repository</a>
+            </p>
+            <p>Version: {APP_VERSION}</p>
+          </div>
+        </Modal>
+      )}
 
-      <dialog
-        ref={dialogRef}
-        className="animatedDialog urlImportDialog"
-        onClick={handleUrlDialogClick}
-        aria-labelledby="url-import-dialog-title"
-        aria-modal="true"
-      >
-        <div className="modalHeader">
-          <h3 id="url-import-dialog-title">Load from URL</h3>
-          <button style={{ border: '0px solid transparent', fontSize: '20px', paddingTop: '2px', paddingRight: '2px', fontWeight: 'bold' }} className="btn btnClose" onClick={closeUrlModal}>×</button>
-        </div>
-        <div className="modalBody">
+      {dialog === 'url' && (
+        <Modal
+          title="Load from URL"
+          size="large"
+          onClose={closeImport}
+          onSubmit={loadFromUrl}
+          busy={busy}
+          actions={loadButton}
+        >
           <div className="field">
-            <label>URL</label>
-            <input 
-              ref={urlInputRef}
-              className="inputModal"
-              value={url} 
-              onChange={e => setUrl(e.target.value)} 
-              placeholder="https://..."
+            <label htmlFor="schedule-url">URL</label>
+            <input
+              id="schedule-url"
+              type="url"
+              data-initial-focus
+              value={url}
+              onChange={event => changeUrl(event.target.value)}
+              placeholder="https://…"
+              required
+              aria-invalid={Boolean(hint)}
+              aria-describedby={hint ? 'url-hint' : undefined}
             />
-            {hint ? <div className="muted">{hint}</div> : null}
+            {hint && <div id="url-hint" className="muted" role="status">{hint}</div>}
           </div>
 
-          <div className="field" style={{ marginTop: 12 }}>
-            <label>Format</label>
-            <select
-              value={format}
-              onChange={e => setFormat(e.target.value as ScheduleFormat | '')}
-              style={{ width: '100%' }}
-            >
-              <option value="">Auto-detect</option>
-              {allFormats.map(fmt => (
-                <option key={fmt.id} value={fmt.id}>
-                  {fmt.label}
-                </option>
-              ))}
-            </select>
-          </div>
-
+          {formatField}
 
           {importOptionsEnabled && (
-            <div
-              className={`field advancedImportOptions${advancedImportOptionsOpen ? ' is-open' : ''}`}
-              style={{ marginTop: 22, marginBottom: 22 }}
-            >
+            <div className={`advancedImportOptions${advancedImportOptionsOpen ? ' is-open' : ''}`}>
               <button
                 type="button"
                 className="advancedImportOptionsToggle"
@@ -696,160 +527,123 @@ export default function EndpointScreen(props: {
                 aria-hidden={!advancedImportOptionsOpen}
               >
                 <div className="advancedImportOptionsContent">
-                  <div style={{ marginTop: 10, display: 'flex', flexDirection: 'column', gap: 10 }}>
-                    {IMPORT_TITLE_PARAM_ENABLED && (
-                      <div>
-                        <label>Schedule title &ndash; overrides the detected</label>
-                        <input
-                          className="inputModal"
-                          value={titleOverride}
-                          onChange={e => setTitleOverride(e.target.value)}
-                          placeholder=""
-                          maxLength={MAX_IMPORT_TITLE_LENGTH}
-                        />
-                      </div>
-                    )}
-                    {IMPORT_DATERANGE_PARAM_ENABLED && (
-                      <>
-                        <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
-                          <div style={{ flex: '1 1 160px' }}>
-                            <label>Start date/time</label>
-                            <input
-                              className="inputModal"
-                              value={startDate}
-                              onChange={e => setStartDate(e.target.value)}
-                              placeholder="YYYY-MM-DD or ISO 8601"
-                              style={{ width: '100%' }}
-                            />
-                          </div>
-                          <div style={{ flex: '1 1 160px' }}>
-                            <label>End date/time</label>
-                            <input
-                              className="inputModal"
-                              value={endDate}
-                              onChange={e => setEndDate(e.target.value)}
-                              placeholder="YYYY-MM-DD or ISO 8601"
-                              style={{ width: '100%' }}
-                            />
-                          </div>
-                          <div className="muted" style={{ fontSize: '12px', flexBasis: '100%', textAlign: 'center' }}>
-                            Sessions outside this date range are excluded during data import.
-                          </div>
-                        </div>
-                        <div>
-                          <label>Time zone &ndash; IANA identifier, overrides schedule time zone</label>
+                  {IMPORT_TITLE_PARAM_ENABLED && (
+                    <div className="field">
+                      <label htmlFor="import-title">Schedule title</label>
+                      <input
+                        id="import-title"
+                        type="text"
+                        value={titleOverride}
+                        onChange={event => setTitleOverride(event.target.value)}
+                        placeholder="Use detected title"
+                        maxLength={MAX_IMPORT_TITLE_LENGTH}
+                      />
+                    </div>
+                  )}
+                  {IMPORT_DATERANGE_PARAM_ENABLED && (
+                    <>
+                      <div className="importDates">
+                        <div className="field">
+                          <label htmlFor="import-start">Start date/time</label>
                           <input
-                            className="inputModal"
-                            value={timeZone}
-                            onChange={e => setTimeZone(e.target.value)}
-                            list="iana-time-zones"
-                            placeholder="Automatic (from schedule)"
-                            autoComplete="off"
+                            id="import-start"
+                            type="text"
+                            value={startDate}
+                            onChange={event => setStartDate(event.target.value)}
+                            placeholder="YYYY-MM-DD or ISO 8601"
+                            aria-describedby="range-help"
                           />
                         </div>
-                      </>
-                    )}
-                  </div>
+                        <div className="field">
+                          <label htmlFor="import-end">End date/time</label>
+                          <input
+                            id="import-end"
+                            type="text"
+                            value={endDate}
+                            onChange={event => setEndDate(event.target.value)}
+                            placeholder="YYYY-MM-DD or ISO 8601"
+                            aria-describedby="range-help"
+                          />
+                        </div>
+                      </div>
+                      <div className="muted" id="range-help">
+                        Sessions outside this date range are excluded during import.
+                      </div>
+                      <div className="field">
+                        <label htmlFor="import-zone">Time zone (IANA identifier)</label>
+                        <input
+                          id="import-zone"
+                          type="text"
+                          value={timeZone}
+                          onChange={event => setTimeZone(event.target.value)}
+                          list="iana-time-zones"
+                          placeholder="Use schedule time zone"
+                          autoComplete="off"
+                        />
+                      </div>
+                    </>
+                  )}
                 </div>
               </div>
             </div>
           )}
 
-          <div className="muted" style={{ marginTop: 12 }}>
-            Paste a schedule URL. The app stores the schedule and your choices locally for offline use. When using a URL, you can also enable auto-refresh.
+          <div className="muted">
+            Your schedule and preferences are saved on this device for offline use.
+            URL imports also support auto-refresh.
           </div>
-
-          <div className="muted" style={{ marginTop: 10 }}>
-            Examples:{' '}
-            <span 
-              style={{ cursor: 'pointer', textDecoration: 'underline' }}
-              onClick={async () => {
-                const exampleUrl = 'https://api.events.ccc.de/congress/2025/schedule.json'
-                try {
-                  await navigator.clipboard.writeText(exampleUrl)
-                  setUrl(exampleUrl)
-                } catch {
-                  setUrl(exampleUrl)
-                }
-              }}
-            >
-              JSON
-            </span>
-            {' · '}
-            <span 
-              style={{ cursor: 'pointer', textDecoration: 'underline' }}
-              onClick={async () => {
-                const exampleUrl = 'https://fosdem.org/2026/schedule/xml'
-                try {
-                  await navigator.clipboard.writeText(exampleUrl)
-                  setUrl(exampleUrl)
-                } catch {
-                  setUrl(exampleUrl)
-                }
-              }}
-            >
-              XML
-            </span>
-            {' · '}
-            <span 
-              style={{ cursor: 'pointer', textDecoration: 'underline' }}
-              onClick={async () => {
-                const exampleUrl = 'https://pretalx.com/juliacon-2025/schedule/export/schedule.xcal'
-                try {
-                  await navigator.clipboard.writeText(exampleUrl)
-                  setUrl(exampleUrl)
-                } catch {
-                  setUrl(exampleUrl)
-                }
-              }}
-            >
-              XCal
-            </span>
+          <div className="importExamples muted">
+            Examples:
+            {Object.entries(EXAMPLE_URLS).map(([label, example], index) => (
+              <Fragment key={label}>
+                {index > 0 && <span aria-hidden="true">·</span>}
+                <a
+                  href={busy ? undefined : example}
+                  onClick={event => {
+                    if (busy || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return
+                    event.preventDefault()
+                    changeUrl(example)
+                    navigator.clipboard?.writeText(example).catch(() => {})
+                  }}
+                >
+                  {label}
+                </a>
+              </Fragment>
+            ))}
           </div>
+          {error && <ImportError message={error} />}
+        </Modal>
+      )}
 
-          {error ? <div className="error" style={{ marginTop: 10 }}>{error}</div> : null}
-        </div>
-        <div className="modalFooter" style={{ padding: '1rem', display: 'flex', gap: '10px', justifyContent: 'flex-end' }}>
-          <button className="btn" onClick={closeUrlModal}>
-            Cancel
-          </button>
-          <button className="btn btnPrimary" onClick={loadFromUrl} disabled={busy || Boolean(hint)}>
-            {busy ? 'Loading…' : 'Load schedule'}
-          </button>
-        </div>
-      </dialog>
-
-      <dialog
-        ref={timeZoneDialogRef}
-        className="animatedDialog timeZoneDialog"
-        onClick={handleTimeZoneDialogClick}
-        aria-labelledby="time-zone-dialog-title"
-        aria-modal="true"
-      >
-        <div className="modalHeader">
-          <h3 id="time-zone-dialog-title">Time zone required</h3>
-          <button
-            className="btn btnClose"
-            style={{ border: '0px solid transparent', fontSize: '20px', paddingTop: '2px', paddingRight: '2px', fontWeight: 'bold' }}
-            onClick={cancelTimeZoneModal}
-            aria-label="Close time zone dialog"
-          >
-            ×
-          </button>
-        </div>
-        <div className="modalBody">
-          <p className="timeZoneDialogText">
-            This schedule does not provide a usable event time zone. Select one so session dates and times are interpreted correctly.
+      {dialog === 'timezone' && (
+        <Modal
+          title="Time zone required"
+          onClose={closeImport}
+          onSubmit={() => continueWithTimeZone(timeZoneSelection)}
+          busy={busy}
+          actions={
+            <>
+              <button type="button" className="btn" onClick={() => continueWithTimeZone(deviceTimeZone)} disabled={busy}>
+                Use my time zone
+              </button>
+              <button type="submit" className="btn btnPrimary" disabled={busy || !timeZoneSelection}>
+                {busy ? 'Loading…' : 'Continue'}
+              </button>
+            </>
+          }
+        >
+          <p>
+            This schedule does not specify a usable time zone. Choose one to display session times correctly.
           </p>
-          {eventCountries.length > 0 ? (
+          {eventCountries.length > 0 && (
             <>
               <div className="field">
-                <label>Event country</label>
+                <label htmlFor="event-country">Event country</label>
                 <select
-                  className="inputModal"
+                  id="event-country"
                   value={eventCountryCode}
                   onChange={event => selectEventCountry(event.target.value)}
-                  autoFocus
+                  data-initial-focus
                 >
                   <option value="">Select a country…</option>
                   {eventCountries.map(country => (
@@ -857,122 +651,74 @@ export default function EndpointScreen(props: {
                   ))}
                 </select>
               </div>
-              {selectedEventCountry?.timeZones.length === 1 ? (
-                <div className="muted">
-                  Time zone: {selectedEventCountry.timeZones[0]}
-                </div>
-              ) : null}
-              {(selectedEventCountry?.timeZones.length ?? 0) > 1 ? (
+              {selectedEventCountry?.timeZones.length === 1 && (
+                <div className="muted" role="status">Time zone: {selectedEventCountry.timeZones[0]}</div>
+              )}
+              {selectedEventCountry && selectedEventCountry.timeZones.length > 1 && (
                 <div className="field">
-                  <label>Event region</label>
+                  <label htmlFor="event-region">Event region</label>
                   <select
-                    className="inputModal"
+                    id="event-region"
                     value={timeZoneSelection}
                     onChange={event => setTimeZoneSelection(event.target.value)}
                   >
                     <option value="">Select the event region…</option>
-                    {selectedEventCountry!.timeZones.map(zone => (
+                    {selectedEventCountry.timeZones.map(zone => (
                       <option key={zone} value={zone}>{formatTimeZoneChoice(zone)}</option>
                     ))}
                   </select>
                 </div>
-              ) : null}
+              )}
             </>
-          ) : null}
+          )}
 
-          <details className="timeZoneAdvancedChoice">
+          <details className="timeZoneAdvancedChoice" open={!eventCountries.length}>
             <summary>Choose an IANA time zone manually</summary>
-            <div className="field" style={{ marginTop: 10 }}>
+            <div className="field">
+              <label htmlFor="event-zone">Time zone</label>
               <select
-                className="inputModal"
+                id="event-zone"
                 value={timeZoneSelection}
                 onChange={event => setTimeZoneSelection(event.target.value)}
-                autoFocus={eventCountries.length === 0}
+                data-initial-focus={!eventCountries.length || undefined}
               >
                 <option value="">Select a time zone…</option>
                 {supportedTimeZones.map(zone => <option key={zone} value={zone}>{zone}</option>)}
               </select>
             </div>
           </details>
-          <div className="muted" style={{ marginTop: 10 }}>
-            If you do not know the event time zone, use your current device time zone ({deviceTimeZone}).
+          <div className="muted">
+            If you are unsure, use your device time zone ({deviceTimeZone}).
           </div>
-          {timeZoneError ? <div className="error" style={{ marginTop: 12 }}>{timeZoneError}</div> : null}
-        </div>
-        <div className="modalFooter timeZoneDialogActions">
-          <button className="btn" onClick={cancelTimeZoneModal} disabled={busy}>
-            Cancel
-          </button>
-          <button className="btn" onClick={continueWithDeviceTimeZone} disabled={busy}>
-            Use my time zone
-          </button>
-          <button
-            className="btn btnPrimary"
-            onClick={continueWithSelectedTimeZone}
-            disabled={busy || !timeZoneSelection.trim()}
-          >
-            Continue
-          </button>
-        </div>
-      </dialog>
+          {error && <ImportError message={error} />}
+        </Modal>
+      )}
 
-      <dialog ref={fileDialogRef}>
-        <div className="modalHeader">
-          <h3>Import File</h3>
-          <button className="btn btnClose" onClick={() => { setShowFileModal(false); setSelectedFile(null); setFileFormat(''); setError(null); }}>×</button>
-        </div>
-        <div className="modalBody">
+      {dialog === 'file' && selectedFile && (
+        <Modal
+          title="Import file"
+          onClose={closeImport}
+          onSubmit={() => loadFromFile(selectedFile)}
+          busy={busy}
+          actions={loadButton}
+        >
           <div className="field">
-            <label>Selected File</label>
-            <div style={{ 
-              padding: '8px 12px', 
-              background: 'var(--color-bg-secondary)', 
-              borderRadius: '4px',
-              fontFamily: 'monospace',
-              fontSize: '14px'
-            }}>
-              {selectedFile?.name || 'No file selected'}
-            </div>
+            <span className="fieldLabel">Selected file</span>
+            <div className="importFileName">{selectedFile.name}</div>
           </div>
-
-          <div className="field" style={{ marginTop: 12 }}>
-            <label>Format</label>
-            <select
-              value={fileFormat}
-              onChange={e => setFileFormat(e.target.value as ScheduleFormat | '')}
-              style={{ width: '100%' }}
-            >
-              <option value="">Auto-detect</option>
-              {allFormats.map(fmt => (
-                <option key={fmt.id} value={fmt.id}>
-                  {fmt.label}
-                </option>
-              ))}
-            </select>
-            <div className="muted" style={{ marginTop: 4, fontSize: '12px' }}>
-              Format is auto-detected from file extension. Select manually if detection fails or is incorrect.
-            </div>
+          {formatField}
+          <div className="muted">
+            The file extension determines the format. Change it if detection is incorrect.
           </div>
+          {error && <ImportError message={error} />}
+        </Modal>
+      )}
 
-          {error ? <div className="error" style={{ marginTop: 10 }}>{error}</div> : null}
-        </div>
-        <div className="modalFooter" style={{ padding: '1rem', display: 'flex', gap: '10px', justifyContent: 'flex-end' }}>
-          <button className="btn" onClick={() => { setShowFileModal(false); setSelectedFile(null); setFileFormat(''); setError(null); }}>
-            Cancel
-          </button>
-          <button 
-            className="btn btnPrimary" 
-            onClick={() => selectedFile && loadFromFile(selectedFile)} 
-            disabled={busy || !selectedFile}
-          >
-            {busy ? 'Loading…' : 'Load schedule'}
-          </button>
-        </div>
-      </dialog>
-
-      <datalist id="iana-time-zones">
-        {supportedTimeZones.map(zone => <option key={zone} value={zone} />)}
-      </datalist>
+      {dialog === 'url' && advancedImportOptionsOpen && (
+        <datalist id="iana-time-zones">
+          {supportedTimeZones.map(zone => <option key={zone} value={zone} />)}
+        </datalist>
+      )}
     </>
   )
 }

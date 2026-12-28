@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react'
+import React, { useId, useState, useEffect } from 'react'
 
 export default function CollapsibleSection(props: {
   title: string
@@ -6,6 +6,7 @@ export default function CollapsibleSection(props: {
   storageKey?: string
   children: React.ReactNode
 }) {
+  const contentId = useId()
   const [isOpen, setIsOpen] = useState(() => {
     if (props.storageKey) {
       const stored = localStorage.getItem(`collapsible:${props.storageKey}`)
@@ -25,15 +26,23 @@ export default function CollapsibleSection(props: {
   return (
     <div className="collapsibleSection">
       <button
+        type="button"
         className="collapsibleHeader"
         onClick={() => setIsOpen(!isOpen)}
+        aria-controls={contentId}
         aria-expanded={isOpen}
       >
         <span>{props.title}</span>
-        <span className="collapsibleArrow">{isOpen ? '▲' : '▼'}</span>
+        <span className="collapsibleArrow" aria-hidden="true">▼</span>
       </button>
-      <div className={`collapsibleContent ${isOpen ? 'collapsibleContentOpen' : ''}`}>
-        {isOpen && <div className="collapsibleBody">{props.children}</div>}
+      <div
+        id={contentId}
+        className="collapsibleContent"
+        ref={element => { if (element) element.inert = !isOpen }}
+      >
+        <div className="collapsibleClip">
+          <div className="collapsibleBody">{props.children}</div>
+        </div>
       </div>
     </div>
   )

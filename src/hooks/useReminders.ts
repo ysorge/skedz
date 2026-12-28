@@ -1,5 +1,5 @@
 import { useState, useEffect, useCallback, useRef } from 'react'
-import { loadUserPreferences, updateReminderSettings } from '../data/userPreferences'
+import { updateReminderSettings } from '../data/userPreferences'
 import {
   cancelScheduled,
   ensureNotificationPermission,
@@ -14,6 +14,8 @@ export type ReminderSettings = {
   offsetMinutes: 0 | 10
 }
 
+const DEFAULT_SETTINGS: ReminderSettings = { enabled: true, offsetMinutes: 10 }
+
 /**
  * Custom hook for managing session reminders.
  * Handles notification permissions, scheduling, and persistence.
@@ -21,12 +23,10 @@ export type ReminderSettings = {
 export function useReminders(
   scheduleKey: ScheduleKey | undefined,
   likedSessions: Session[],
-  sessions: Session[] | null
+  initialSettings: ReminderSettings = DEFAULT_SETTINGS
 ) {
-  const [reminderSettings, setReminderSettings] = useState<ReminderSettings>({
-    enabled: true, 
-    offsetMinutes: 10, 
-  })
+  const [editedSettings, setEditedSettings] = useState<ReminderSettings | null>(null)
+  const reminderSettings = editedSettings ?? initialSettings
   const [reminderStatusText, setReminderStatusText] = useState<string | undefined>(undefined)
   const reminderHandlesRef = useRef<ScheduledHandle[]>([])
 
@@ -38,25 +38,9 @@ export function useReminders(
         : ('unsupported' as const),
   }
 
-  // Load reminder settings when schedule key changes
   useEffect(() => {
-    if (!scheduleKey) {
-      setReminderSettings({ enabled: true, offsetMinutes: 10 }) 
-      setReminderStatusText(undefined)
-      return
-    }
-
-    let cancelled = false
-
-    loadUserPreferences(scheduleKey).then(prefs => {
-      if (!cancelled) {
-        setReminderSettings(prefs.reminderSettings)
-      }
-    })
-
-    return () => {
-      cancelled = true
-    }
+    setEditedSettings(null)
+    setReminderStatusText(undefined)
   }, [scheduleKey])
 
   // Clean up reminders on unmount
@@ -73,7 +57,6 @@ export function useReminders(
     reminderHandlesRef.current = []
     setReminderStatusText(undefined)
 
-    if (!sessions) return
     if (!notificationSupport.supported) return
     if (Notification.permission !== 'granted') return
     if (!reminderSettings.enabled) return
@@ -93,30 +76,26 @@ export function useReminders(
     )
 
     return () => cancelScheduled(handles)
-  }, [likedSessions, reminderSettings.enabled, reminderSettings.offsetMinutes, notificationSupport.supported])
+  }, [likedSessions, reminderSettings, notificationSupport.supported])
 
-  // Persist reminder settings when they change
-  useEffect(() => {
-    if (!scheduleKey || !sessions) return
-
-    updateReminderSettings(scheduleKey, reminderSettings).catch(error => {
+  const updateSettings = useCallback((updates: Partial<ReminderSettings>) => {
+    if (!scheduleKey) return
+    const next = { ...reminderSettings, ...updates }
+    setEditedSettings(next)
+    updateReminderSettings(scheduleKey, next).catch(error => {
       console.error('Failed to save reminder settings:', error)
     })
-  }, [scheduleKey, sessions, reminderSettings])
+  }, [scheduleKey, reminderSettings])
 
   const requestPermission = useCallback(async () => {
     const result = await ensureNotificationPermission()
     if (result !== 'granted') {
-      setReminderSettings(prev => ({ ...prev, enabled: false }))
+      updateSettings({ enabled: false })
       setReminderStatusText('Notifications are not enabled.')
     } else {
       setReminderStatusText('Notifications enabled. Keep the app open for reminders to fire.')
     }
-  }, [])
-
-  const updateSettings = useCallback((updates: Partial<ReminderSettings>) => {
-    setReminderSettings(prev => ({ ...prev, ...updates }))
-  }, [])
+  }, [updateSettings])
 
   return {
     reminderSettings,

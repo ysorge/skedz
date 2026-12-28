@@ -1,6 +1,8 @@
-import React, { useCallback, useEffect, useMemo, useState, lazy, Suspense, useRef } from 'react'
+import { useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useState, useRef } from 'react'
+import EndpointScreen from '../components/EndpointScreen'
 import FiltersSidebar from '../components/FiltersSidebar'
 import SessionList from '../components/SessionList'
+import SessionModal from '../components/SessionModal'
 import { DEFAULT_FILTERS, applyFilters, uniqSorted, type Filters } from '../utils/filters'
 import { downloadTextFile, sessionsToCsv, sessionsToIcs, sessionsToJson } from '../utils/export'
 import { useScheduleManager } from '../hooks/useScheduleManager'
@@ -8,18 +10,14 @@ import { useLikedSessions } from '../hooks/useLikedSessions'
 import { useReminders } from '../hooks/useReminders'
 import { useViewParams } from '../hooks/useViewParams'
 import { useAutoRefresh } from '../hooks/useAutoRefresh'
-import { isCongressRunning, isCongressOver } from '../utils/congressState'
 import type { Session } from '../data/normalizeSchedule'
-import { updateScheduleTitle } from '../data/storage'
+import Modal from '../components/Modal'
+import RenameScheduleModal from '../components/RenameScheduleModal'
 import { sanitizeImportTitle, type ImportDateOptions, type ImportFilter } from '../utils/importParams'
 import { IMPORT_TITLE_PARAM_ENABLED, IMPORT_DATERANGE_PARAM_ENABLED } from '../utils/featureFlags'
 import type { ScheduleImportIssue } from '../data/formats/types'
 import { getDayKeyInTimeZone } from '../utils/date'
 import { removeImportLinkParams } from '../utils/importLink'
-
-// Lazy load components that aren't needed on initial render
-const EndpointScreen = lazy(() => import('../components/EndpointScreen'))
-const SessionModal = lazy(() => import('../components/SessionModal'))
 
 interface BeforeInstallPromptEvent extends Event {
   prompt: () => Promise<void>
@@ -28,16 +26,25 @@ interface BeforeInstallPromptEvent extends Event {
 
 export default function App() {
   // Custom hooks for separated concerns
-  const { scheduleData, loading, loadSchedule, saveNewSchedule, updateSchedule, updateAutoReloadMinutes, clearSchedule } = useScheduleManager()
+  const {
+    scheduleData, library, loading, loadSchedule, openSchedule, saveNewSchedule,
+    updateSchedule, updateAutoReloadMinutes, clearSchedule, setScheduleTitle,
+  } = useScheduleManager()
+  const [returningHome, setReturningHome] = useState(false)
   
   const sessions = scheduleData?.sessions ?? null
   const scheduleKey = scheduleData?.scheduleKey
+
+  useLayoutEffect(() => {
+    window.scrollTo(0, 0)
+  }, [scheduleKey])
   
   const { viewParams, updateViewParams } = useViewParams(sessions)
 
   const { likedIds, likedSessions, showMyChoicesOnly, toggleLike, toggleMyChoicesFilter } = useLikedSessions(
     scheduleKey,
-    sessions
+    sessions,
+    scheduleData?.initialPreferences.likedSessionIds
   )
 
   const {
@@ -46,7 +53,7 @@ export default function App() {
     notificationSupport,
     updateSettings: updateReminderSettings,
     requestPermission,
-  } = useReminders(scheduleKey, likedSessions, sessions)
+  } = useReminders(scheduleKey, likedSessions, scheduleData?.initialPreferences.reminderSettings)
 
   const { refreshState, canRefresh, refreshNow } = useAutoRefresh(
     scheduleData?.endpointUrl,
@@ -74,8 +81,6 @@ export default function App() {
   
   // Rename dialog state
   const [renameDialogOpen, setRenameDialogOpen] = useState(false)
-  const [renameValue, setRenameValue] = useState('')
-  const renameDialogRef = useRef<HTMLDialogElement | null>(null)
 
   // PWA install prompt
   const [deferredPrompt, setDeferredPrompt] = useState<BeforeInstallPromptEvent | null>(null)
@@ -85,36 +90,18 @@ export default function App() {
   })
 
   // Toggle past sessions visibility and persist to localStorage
-  const togglePastSessions = () => {
+  const togglePastSessions = useCallback(() => {
     setShowPastSessions(prev => {
       const next = !prev
       localStorage.setItem('showPastSessions', String(next))
       return next
     })
-  }
-
-  // Force re-render every minute to update live indicators and session states
-  const [, setTick] = useState(0)
-  useEffect(() => {
-    if (!sessions) return
-    
-    // Update every 30 seconds during congress
-    const interval = setInterval(() => {
-      setTick(tick => tick + 1)
-    }, 30000) // 30 seconds
-    
-    return () => clearInterval(interval)
-  }, [sessions])
-
-  // Determine congress state
-  const congressRunning = useMemo(() => sessions ? isCongressRunning(sessions) : false, [sessions])
-  const congressOver = useMemo(() => sessions ? isCongressOver(sessions) : false, [sessions])
+  }, [])
 
   // Check for URL parameter on mount
   const [prefillUrl, setPrefillUrl] = useState<string | null>(null)
   const [prefillTitle, setPrefillTitle] = useState<string | undefined>(undefined)
   const [prefillImportOptions, setPrefillImportOptions] = useState<ImportDateOptions | undefined>(undefined)
-  const [hasCheckedUrlParam, setHasCheckedUrlParam] = useState(false)
   const hasProcessedUrlParam = useRef(false)
 
   const consumeImportLink = useCallback(() => {
@@ -150,41 +137,12 @@ export default function App() {
         if (start || end || timeZone) setPrefillImportOptions({ start, end, timeZone })
       }
 
-      // Clear current schedule to show EndpointScreen with prefilled URL
-      ;(async () => {
-        await clearSchedule()
-        setHasCheckedUrlParam(true)
-      })()
+      void clearSchedule()
     } else {
-      setHasCheckedUrlParam(true)
+      void loadSchedule()
     }
-  }, [clearSchedule])
-
-  // Load schedule on mount (only if no URL parameter)
-  useEffect(() => {
-    if (hasCheckedUrlParam && prefillUrl === null) {
-      loadSchedule()
-    }
-  }, [loadSchedule, prefillUrl, hasCheckedUrlParam])
+  }, [clearSchedule, loadSchedule])
   
-  // Manage rename dialog
-  useEffect(() => {
-    const dlg = renameDialogRef.current
-    if (!dlg) return
-    if (renameDialogOpen) {
-      if (!dlg.open) dlg.showModal()
-    } else {
-      if (dlg.open) dlg.close()
-    }
-
-    const onCancel = (e: Event) => {
-      e.preventDefault()
-      closeRenameDialog()
-    }
-    dlg.addEventListener('cancel', onCancel)
-    return () => dlg.removeEventListener('cancel', onCancel)
-  }, [renameDialogOpen])
-
   // Capture PWA install prompt
   useEffect(() => {
     const handler = (e: Event) => {
@@ -228,10 +186,9 @@ export default function App() {
   async function handleInstall() {
     if (!deferredPrompt) return
     deferredPrompt.prompt()
-    const { outcome } = await deferredPrompt.userChoice
+    await deferredPrompt.userChoice
     setDeferredPrompt(null)
-    setShowInstallPrompt(false)
-    localStorage.setItem('installPromptDismissed', 'true')
+    dismissInstall()
   }
 
   function dismissInstall() {
@@ -239,36 +196,6 @@ export default function App() {
     localStorage.setItem('installPromptDismissed', 'true')
   }
   
-  // Rename handlers
-  function handleTitleClick() {
-    if (!scheduleKey || !scheduleData) return
-    setRenameValue(scheduleData.conferenceTitle || 'Untitled Schedule')
-    setRenameDialogOpen(true)
-  }
-
-  function closeRenameDialog() {
-    setRenameDialogOpen(false)
-    setRenameValue('')
-  }
-
-  async function handleRenameSubmit(e: React.FormEvent) {
-    e.preventDefault()
-    
-    if (!scheduleKey || !renameValue.trim()) {
-      return
-    }
-
-    try {
-      await updateScheduleTitle(scheduleKey, renameValue.trim())
-      // Reload schedule to update the displayed title
-      await loadSchedule()
-      closeRenameDialog()
-    } catch (error) {
-      console.error('Failed to rename schedule:', error)
-      alert('Failed to rename schedule. Please try again.')
-    }
-  }
-
   // Compute facets for filters
   const activeTimeZone = viewParams.timezoneMode === 'schedule'
     ? scheduleData?.conferenceTimeZoneName
@@ -290,15 +217,19 @@ export default function App() {
     }
   }, [facets.days, filters.day])
 
-  // Apply filters
+  // Keep the controls responsive while React prepares a new result list.
+  const listFilters = useDeferredValue(filters)
+  const listView = useDeferredValue(viewParams)
+  const activeLikes = useDeferredValue(showMyChoicesOnly ? likedIds : null)
+  // Restart progressive rendering for new search results, but keep the
+  // visible rows and scroll position when refreshing the same schedule.
+  const listKey = JSON.stringify([listView, listFilters, activeLikes !== null])
+  const listTimeZone = listView.timezoneMode === 'schedule' ? scheduleData?.conferenceTimeZoneName : undefined
   const filtered = useMemo(() => {
     if (!sessions) return []
-    let result = applyFilters(sessions, filters, activeTimeZone)
-    if (showMyChoicesOnly) {
-      result = result.filter(s => likedIds.has(s.id))
-    }
-    return result
-  }, [sessions, filters, showMyChoicesOnly, likedIds, activeTimeZone])
+    const result = applyFilters(sessions, listFilters, listTimeZone)
+    return activeLikes ? result.filter(s => activeLikes.has(s.id)) : result
+  }, [sessions, listFilters, activeLikes, listTimeZone])
 
   // Handle new schedule loaded from endpoint or file
   async function onLoaded(data: {
@@ -332,7 +263,9 @@ export default function App() {
 
   // Change source handler
   async function changeSource() {
+    setReturningHome(true)
     await clearSchedule()
+    setReturningHome(false)
     setFilters(DEFAULT_FILTERS)
     setSelected(null)
   }
@@ -368,10 +301,8 @@ export default function App() {
   // Loading state
   if (loading) {
     return (
-      <div className="container">
-        <div className="card">
-          <div className="cardBody">Loading…</div>
-        </div>
+      <div className="appLoading" role="status">
+        <span className="sessionLoading">Loading Skedz…</span>
       </div>
     )
   }
@@ -379,70 +310,72 @@ export default function App() {
   // No schedule loaded - show endpoint screen
   if (!sessions) {
     return (
-      <Suspense fallback={<div className="container"><div className="card"><div className="cardBody">Loading…</div></div></div>}>
-        <EndpointScreen 
-          initialUrl={scheduleData?.endpointUrl}
-          prefillUrl={prefillUrl}
-          prefillTitle={prefillTitle}
-          prefillImportOptions={prefillImportOptions}
-          onImportRequestDismissed={consumeImportLink}
-          onLoaded={onLoaded}
-          showInstallButton={!!deferredPrompt}
-          onInstall={handleInstall}
-        />
-      </Suspense>
+      <EndpointScreen
+        initialSchedules={library ?? []}
+        prefillUrl={prefillUrl}
+        prefillTitle={prefillTitle}
+        prefillImportOptions={prefillImportOptions}
+        onImportRequestDismissed={consumeImportLink}
+        onOpenSchedule={openSchedule}
+        onLoaded={onLoaded}
+        showInstallButton={!!deferredPrompt}
+        onInstall={handleInstall}
+      />
     )
   }
 
-  const liked = selected ? likedIds.has(selected.id) : false
-
   return (
     <>
-      <div className="navBar btnBack" onClick={changeSource}>
+      <button type="button" className="navBar btnBack" onClick={changeSource} disabled={returningHome} aria-busy={returningHome}>
         <svg width="20" height="20" viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg">
           <path d="M10 12L6 8L10 4" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"/>
         </svg>
         <span>Home</span>
-      </div>
+        {returningHome && <span className="sessionLoading" aria-hidden="true" />}
+      </button>
 
-      <div className="container">
-        {showInstallPrompt && (
-          <div className="installPrompt">
-            <div className="installPromptContent">
-              <p>Install this app for offline access?</p>
-              <div className="installPromptButtons">
-                <button onClick={handleInstall} className="btnInstall">Install</button>
-                <button onClick={dismissInstall} className="btnDismiss">Not now</button>
-              </div>
-            </div>
-          </div>
+      <div className="container scheduleScreen">
+        {showInstallPrompt && deferredPrompt && !selected && !renameDialogOpen && (
+          <Modal
+            title="Install Skedz"
+            size="small"
+            cancelLabel="Not now"
+            onClose={dismissInstall}
+            onSubmit={handleInstall}
+            actions={<button type="submit" className="btn btnPrimary">Install</button>}
+          >
+            <p>Install this app for offline access?</p>
+          </Modal>
         )}
 
         {scheduleData?.conferenceTitle && (
-          <h1 
-            className="conferenceTitle" 
-            onClick={handleTitleClick}
-            style={{ cursor: 'pointer' }}
-          >
-            {scheduleData.conferenceTitle}
+          <h1 className="conferenceTitle">
+            <button
+              type="button"
+              aria-haspopup="dialog"
+              aria-label={`Rename schedule: ${scheduleData.conferenceTitle}`}
+              onClick={() => setRenameDialogOpen(true)}
+            >
+              {scheduleData.conferenceTitle}
+            </button>
           </h1>
         )}
       
         <div className="appShell">
         <SessionList
+          key={listKey}
           sessions={filtered}
           fetchedAt={scheduleData?.fetchedAt}
-          onSelect={s => setSelected(s)}
-          viewMode={viewParams.viewMode}
-          showTimeRange={viewParams.showTimeRange}
-          showDuration={viewParams.showDuration}
-          timezoneMode={viewParams.timezoneMode}
+          onSelect={setSelected}
+          viewMode={listView.viewMode}
+          showTimeRange={listView.showTimeRange}
+          showDuration={listView.showDuration}
+          timezoneMode={listView.timezoneMode}
           scheduleTimeZoneName={scheduleData?.conferenceTimeZoneName}
           importIssues={scheduleData?.importIssues}
           likedIds={likedIds}
           onToggleLike={toggleLike}
-          congressRunning={congressRunning}
-          congressOver={congressOver}
+          allSessions={sessions}
           showPastSessions={showPastSessions}
           onTogglePastSessions={togglePastSessions}
         />
@@ -475,18 +408,16 @@ export default function App() {
         />
       </div>
 
-      <Suspense fallback={null}>
+      {selected && (
         <SessionModal
           session={selected}
           onClose={() => setSelected(null)}
-          liked={liked}
-          onToggleLike={() => {
-            if (selected) toggleLike(selected.id)
-          }}
+          liked={likedIds.has(selected.id)}
+          onToggleLike={() => toggleLike(selected.id)}
           timezoneMode={viewParams.timezoneMode}
           scheduleTimeZoneName={scheduleData?.conferenceTimeZoneName}
         />
-      </Suspense>
+      )}
 
       <div style={{ marginTop: 14 }} className="muted">
         Offline-first: schedule data and your favorites are saved independently on this device. Your liked sessions
@@ -506,36 +437,14 @@ export default function App() {
       </div>
     </div>
     
-    <dialog ref={renameDialogRef}>
-      <div className="modalHeader">
-        <h3>Rename Schedule</h3>
-        <button className="btn btnClose" onClick={closeRenameDialog}>×</button>
-      </div>
-      <form onSubmit={handleRenameSubmit}>
-        <div className="modalBody">
-          <div className="field">
-            <label>Schedule Title</label>
-            <input
-              className="inputModal"
-              type="text"
-              value={renameValue}
-              onChange={(e) => setRenameValue(e.target.value)}
-              placeholder="Enter schedule title"
-              autoFocus
-              required
-            />
-          </div>
-        </div>
-        <div className="modalFooter" style={{ padding: '1rem', display: 'flex', gap: '10px', justifyContent: 'flex-end' }}>
-          <button type="button" className="btn" onClick={closeRenameDialog}>
-            Cancel
-          </button>
-          <button type="submit" className="btn btnPrimary" disabled={!renameValue.trim()}>
-            Rename
-          </button>
-        </div>
-      </form>
-    </dialog>
+    {renameDialogOpen && scheduleKey && (
+      <RenameScheduleModal
+        scheduleKey={scheduleKey}
+        initialTitle={scheduleData.conferenceTitle || 'Untitled Schedule'}
+        onClose={() => setRenameDialogOpen(false)}
+        onRenamed={setScheduleTitle}
+      />
+    )}
     </>
   )
 }
