@@ -92,6 +92,11 @@ server {
     # Routing Configuration
     # =====================================================
     
+    # No link preview for /?url=... (not inside location: breaks try_files)
+    if ($arg_url) {
+        rewrite ^/$ /no-preview.html last;
+    }
+
     # SPA routing - serve index.html for all routes
     location / {
         try_files $uri $uri/ /index.html;
