@@ -143,6 +143,7 @@ export default function EndpointScreen(props: {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [showUrlModal, setShowUrlModal] = useState(false)
+  const [showAboutModal, setShowAboutModal] = useState(false)
   const [showFileModal, setShowFileModal] = useState(false)
   const [selectedFile, setSelectedFile] = useState<File | null>(null)
   const [fileFormat, setFileFormat] = useState<ScheduleFormat | ''>('')
@@ -205,6 +206,8 @@ export default function EndpointScreen(props: {
   const urlInputRef = useRef<HTMLInputElement | null>(null)
   const dialogRef = useAnimatedDialog(showUrlModal, closeUrlModal, urlInputRef)
   const timeZoneDialogRef = useAnimatedDialog(showTimeZoneModal, cancelTimeZoneModal)
+  const closeAboutModal = useCallback(() => setShowAboutModal(false), [])
+  const aboutDialogRef = useAnimatedDialog(showAboutModal, closeAboutModal)
 
   // Handle prefillUrl (and optional title/date-range) from URL parameters
   useEffect(() => {
@@ -515,7 +518,19 @@ export default function EndpointScreen(props: {
         </div>
       )}
 
-      <div className="navBar navBarLogo">
+      <div
+        className="navBar navBarLogo"
+        role="button"
+        tabIndex={0}
+        aria-haspopup="dialog"
+        onClick={() => setShowAboutModal(true)}
+        onKeyDown={e => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault()
+            setShowAboutModal(true)
+          }
+        }}
+      >
         <picture>
           <source srcSet="/pwa-icons/logo-dark.svg" media="(prefers-color-scheme: dark)" />
           <img src="/pwa-icons/logo-bright.svg" alt="Skedz logo" width="32" height="32" />
@@ -575,6 +590,37 @@ export default function EndpointScreen(props: {
           </div>
         </div>
       </div>
+
+      <dialog
+        ref={aboutDialogRef}
+        className="animatedDialog aboutDialog"
+        onClick={e => { if (isDialogBackdropClick(e)) closeAboutModal() }}
+        aria-labelledby="about-dialog-title"
+        aria-modal="true"
+      >
+        <div className="modalHeader">
+          <h3 id="about-dialog-title">About Skedz</h3>
+          <button style={{ border: '0px solid transparent', fontSize: '20px', paddingTop: '2px', paddingRight: '2px', fontWeight: 'bold' }} className="btn btnClose" onClick={closeAboutModal}>×</button>
+        </div>
+        <div className="modalBody">
+          <p style={{ marginTop: 0 }}>
+            Skedz is an offline-first app for congress and conference schedules.
+            Create your personal schedule and get reminders, even without a connection.
+          </p>
+          <p>
+            Website: <a href="https://skedz.org" target="_blank" rel="noopener noreferrer">skedz.org</a><br />
+            Source code: <a href="https://github.com/ysorge/skedz" target="_blank" rel="noopener noreferrer">GitHub repository</a>
+          </p>
+          <p style={{ marginBottom: 0 }}>
+            Version: {import.meta.env.VITE_APP_VERSION || '0.1.0'}
+          </p>
+        </div>
+        <div className="modalFooter" style={{ padding: '1rem', display: 'flex', gap: '10px', justifyContent: 'flex-end' }}>
+          <button className="btn" onClick={closeAboutModal}>
+            Close
+          </button>
+        </div>
+      </dialog>
 
       <dialog
         ref={dialogRef}

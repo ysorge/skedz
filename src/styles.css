@@ -208,7 +208,6 @@ button, input, select, textarea{ font:inherit; color:inherit; }
   flex-shrink: 0;
 }
 .navBarLogo {
-  cursor: default;
   gap: 12px;
   color: var(--logo-color);
 }
@@ -709,6 +708,9 @@ dialog::backdrop{
   .animatedDialog.is-closing::backdrop{
     transition-duration:0.01ms;
   }
+}
+.aboutDialog{
+  width:max(520px);
 }
 .timeZoneDialog{
   width:min(520px, 92vw);
