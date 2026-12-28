@@ -31,7 +31,7 @@ export default defineConfig({
     serveDirectImportNavigation(),
     react(),
     VitePWA({
-      registerType: 'autoUpdate',
+      registerType: 'prompt',
       includeAssets: ['pwa-icons/icon-192.png', 'pwa-icons/icon-512.png'],
       injectManifest: {
         globPatterns: ['**/*.{js,css,html,png,svg,ico,json,woff,woff2}']

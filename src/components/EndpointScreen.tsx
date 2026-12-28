@@ -92,6 +92,17 @@ function useAnimatedDialog(
   return ref
 }
 
+/** Activates a waiting service worker update if there is one, then reloads. */
+async function reloadApp() {
+  const waiting = (await navigator.serviceWorker?.getRegistration())?.waiting
+  if (!waiting) {
+    window.location.reload()
+    return
+  }
+  navigator.serviceWorker.addEventListener('controllerchange', () => window.location.reload(), { once: true })
+  waiting.postMessage({ type: 'SKIP_WAITING' })
+}
+
 function isDialogBackdropClick(event: React.MouseEvent<HTMLDialogElement>): boolean {
   // Firefox may report native <select> popup clicks outside the dialog.
   if (event.target !== event.currentTarget) return false
@@ -586,7 +597,9 @@ export default function EndpointScreen(props: {
 
         <div style={{ textAlign: 'center', marginTop: '24px', paddingBottom: '20px' }}>
           <div className="muted" style={{ fontSize: '12px' }}>
-            Version {import.meta.env.VITE_APP_VERSION || '0.1.0'}
+            <a href="https://github.com/ysorge/skedz">Version {import.meta.env.VITE_APP_VERSION || '0.1.0'}</a>
+            {' · '}
+            <a href="#" onClick={e => { e.preventDefault(); reloadApp() }}>Reload</a>
           </div>
         </div>
       </div>
