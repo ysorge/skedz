@@ -73,6 +73,10 @@ ServerSignature Off
     # RewriteCond %{HTTPS} !=on
     # RewriteRule ^(.*)$ https://%{HTTP_HOST}/$1 [R=301,L]
     
+    # No link preview for /?url=...
+    RewriteCond %{QUERY_STRING} (^|&)url=[^&]
+    RewriteRule ^$ no-preview.html [L]
+
     # Don't rewrite files or directories that exist
     RewriteCond %{REQUEST_FILENAME} !-f
     RewriteCond %{REQUEST_FILENAME} !-d
