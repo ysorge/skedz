@@ -11,7 +11,7 @@ const updateSW = registerSW({
   onNeedRefresh() {
     console.log('[PWA] New content available')
     // Show user a notification instead of automatically reloading
-    if (confirm('Eine neue Version der App ist verfügbar. Jetzt aktualisieren?')) {
+    if (confirm('A new version of the app is available. Update now?')) {
       updateSW(true)
     }
   },
@@ -30,19 +30,6 @@ const updateSW = registerSW({
     }
   }
 })
-
-// Listen for messages from service worker
-if (navigator.serviceWorker) {
-  navigator.serviceWorker.addEventListener('message', (event) => {
-    if (event.data?.type === 'SW_UPDATED') {
-      console.log('[PWA] Service worker updated')
-      // Show user a notification instead of automatically reloading
-      if (confirm('Die App wurde aktualisiert. Jetzt neu laden?')) {
-        window.location.reload()
-      }
-    }
-  })
-}
 
 ReactDOM.createRoot(document.getElementById('root')!).render(
   <React.StrictMode>
