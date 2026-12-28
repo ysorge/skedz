@@ -62,7 +62,9 @@ function startReminderCheck() {
   // Clear existing interval
   if (reminderCheckInterval !== null) {
     clearInterval(reminderCheckInterval)
+    reminderCheckInterval = null
   }
+  if (activeReminders.length === 0) return
   
   console.log('[SW] Starting reminder check interval')
   

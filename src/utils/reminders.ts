@@ -1,4 +1,5 @@
 import type { Session } from '../data/normalizeSchedule'
+import { MAX_REMINDER_ADVANCE_HOURS, MILLISECONDS_PER_HOUR, MILLISECONDS_PER_MINUTE } from './constants'
 import { showNotification } from './showNotification'
 
 export type ReminderOffset = 0 | 10
@@ -38,79 +39,51 @@ export async function showReminderNotification(title: string, body: string, sess
 }
 
 export function computeFireTime(session: Session, offsetMinutes: number): number {
-  return session.start.getTime() - offsetMinutes * 60_000
+  return session.start.getTime() - offsetMinutes * MILLISECONDS_PER_MINUTE
 }
 
 export function scheduleReminders(opts: {
   likedSessions: Session[]
   settings: ReminderSettings
-}): { handles: ScheduledHandle[]; skipped: number } {
+}): { handles: ScheduledHandle[]; skipped: number; nextCheckAt?: number } {
   const handles: ScheduledHandle[] = []
-  let skipped = 0
-  if (!opts.settings.enabled) {
-    console.log('[Reminders] Not enabled, skipping')
-    return { handles, skipped }
+  if (!opts.settings.enabled) return { handles, skipped: 0 }
+
+  const now = Date.now()
+  const windowMs = MAX_REMINDER_ADVANCE_HOURS * MILLISECONDS_PER_HOUR
+  const { offsetMinutes } = opts.settings
+  const prefix = offsetMinutes === 0 ? 'Starting now' : `Starts in ${offsetMinutes} minutes`
+  let nextCheckAt: number | undefined
+  const reminders = []
+
+  // Use the same time and eligibility decision for the worker and foreground timers.
+  for (const session of opts.likedSessions) {
+    const fireAt = computeFireTime(session, offsetMinutes)
+    if (!Number.isFinite(fireAt) || fireAt <= now) continue
+    const entersWindowAt = fireAt - windowMs
+    if (entersWindowAt > now) {
+      nextCheckAt = Math.min(nextCheckAt ?? Infinity, entersWindowAt)
+      continue
+    }
+
+    const when = session.start.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+    const title = `${prefix}: ${session.title}`
+    const body = session.room ? `${when} • ${session.room}` : when
+    reminders.push({ sessionId: session.id, title, body, fireAt: new Date(fireAt).toISOString() })
+
+    const timeoutId = window.setTimeout(() => {
+      void showReminderNotification(title, body, session.id)
+    }, Math.max(0, fireAt - Date.now()))
+    handles.push({ id: session.id, timeoutId })
   }
 
-  console.log(`[Reminders] Scheduling for ${opts.likedSessions.length} sessions, offset: ${opts.settings.offsetMinutes}min`)
-  
-  // Send reminders to Service Worker for background notifications
-  if ('serviceWorker' in navigator && navigator.serviceWorker.controller) {
-    const reminders = opts.likedSessions.map(s => {
-      const fireAt = computeFireTime(s, opts.settings.offsetMinutes)
-      const when = s.start.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
-      const prefix = opts.settings.offsetMinutes === 0 ? 'Starting now' : `Starts in ${opts.settings.offsetMinutes} minutes`
-      const where = s.room ? ` • ${s.room}` : ''
-      
-      return {
-        sessionId: s.id,
-        title: `${prefix}: ${s.title}`,
-        body: `${when}${where}`,
-        fireAt: new Date(fireAt).toISOString()
-      }
-    }).filter(r => {
-      const fireAt = new Date(r.fireAt).getTime()
-      const delay = fireAt - Date.now()
-      return delay > 0 && delay <= 24 * 60 * 60_000
-    })
-    
-    console.log(`[Reminders] Sending ${reminders.length} reminders to Service Worker`)
-    navigator.serviceWorker.controller.postMessage({
-      type: 'SCHEDULE_REMINDERS',
-      reminders
-    })
-  }
-  
-  // Also keep setTimeout as fallback for when app is in foreground
-  const now = Date.now()
-  for (const s of opts.likedSessions) {
-    const fireAt = computeFireTime(s, opts.settings.offsetMinutes)
-    const delay = fireAt - now
-    console.log(`[Reminders] Session "${s.title}": fireAt=${new Date(fireAt).toISOString()}, delay=${Math.round(delay/1000)}s`)
-    if (delay <= 0) { 
-      console.log(`[Reminders] Skipped (already passed)`)
-      skipped++
-      continue 
-    }
-    if (delay > 24 * 60 * 60_000) { 
-      console.log(`[Reminders] Skipped (>24h away)`)
-      skipped++
-      continue 
-    }
-    const timeoutId = window.setTimeout(() => {
-      console.log(`[Reminders] Firing notification for "${s.title}"`)
-      const when = s.start.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
-      const prefix = opts.settings.offsetMinutes === 0 ? 'Starting now' : `Starts in ${opts.settings.offsetMinutes} minutes`
-      const where = s.room ? ` • ${s.room}` : ''
-      showReminderNotification(`${prefix}: ${s.title}`, `${when}${where}`, s.id)
-    }, delay)
-    handles.push({ id: s.id, timeoutId })
-    console.log(`[Reminders] Scheduled with timeoutId=${timeoutId}`)
-  }
-  console.log(`[Reminders] Total: ${handles.length} scheduled, ${skipped} skipped`)
-  return { handles, skipped }
+  navigator.serviceWorker?.controller?.postMessage({ type: 'SCHEDULE_REMINDERS', reminders })
+  return { handles, skipped: opts.likedSessions.length - handles.length, nextCheckAt }
 }
 
-export function cancelScheduled(handles: ScheduledHandle[]) {
+export function cancelScheduled(handles: ScheduledHandle[], { clearWorker = true } = {}) {
   for (const h of handles) window.clearTimeout(h.timeoutId)
+  if (clearWorker && handles.length) {
+    navigator.serviceWorker?.controller?.postMessage({ type: 'SCHEDULE_REMINDERS', reminders: [] })
+  }
 }
