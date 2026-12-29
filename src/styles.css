@@ -541,7 +541,7 @@ select:focus {
   }
   
   /* Hide end time in table view on mobile */
-  .sessionRowTable .timeRangeEnd {
+  .sessionList[data-view="table"] .timeRangeEnd {
     display: none;
   }
 
@@ -638,6 +638,7 @@ select:focus {
 }
 .time{
   font-size: 13px;
+  white-space: nowrap;
 }
 .sessionTitle{
   font-size:14px;
@@ -955,6 +956,8 @@ html:has(.modal[open]) {
 }
 .sessionList {
   --estimated-row-height: 30px;
+  --session-gap: 12px;
+  --session-inset: 7px;
 }
 .sessionList[data-view="card"] {
   --estimated-row-height: 112px;
@@ -963,7 +966,10 @@ html:has(.modal[open]) {
   .sessionList { --estimated-row-height: 36px; }
 }
 @media (max-width: 600px) {
-  .sessionList { --estimated-row-height: 54px; }
+  .sessionList {
+    --estimated-row-height: 54px;
+    --session-gap: 8px;
+  }
   .sessionList[data-view="card"] { --estimated-row-height: 180px; }
 }
 .sessionBatch {
@@ -1063,9 +1069,29 @@ html:has(.modal[open]) {
 .sessionRowTable {
   display: grid;
   grid-template-columns: auto minmax(0, 1fr) var(--icon-target);
-  gap: 12px;
-  padding-inline: 7px;
+  column-gap: var(--session-gap);
+  padding-inline: var(--session-inset);
   transition: background-color 150ms ease;
+}
+.timeSizer {
+  display: none;
+}
+@supports (grid-template-columns: subgrid) {
+  .sessionList[data-view="table"] .sessionBatch {
+    display: grid;
+    grid-template-columns: max-content minmax(0, 1fr) max-content;
+    column-gap: var(--session-gap);
+  }
+  .sessionRowTable {
+    grid-column: 1 / -1;
+    grid-template-columns: subgrid;
+  }
+  .timeSizer {
+    display: flex;
+    visibility: hidden;
+    height: 0;
+    padding-inline-start: var(--session-inset);
+  }
 }
 .sessionRowTable:hover {
   background: var(--day-header-bg);
@@ -1084,9 +1110,6 @@ html:has(.modal[open]) {
 }
 @media (pointer: coarse) {
   .sessionRowTable { --session-padding: 9px; }
-}
-@media (max-width: 600px) {
-  .sessionRowTable { gap: 8px; }
 }
 
 .sessionPlainText {

@@ -3,6 +3,7 @@ import type { Session } from '../data/normalizeSchedule'
 import type { ViewMode, TimezoneMode } from '../hooks/useViewParams'
 import { formatDayLabel, getDayKeyInTimeZone } from '../utils/date'
 import { createTimeFormatter, formatAge } from '../utils/relativeTime'
+import { MILLISECONDS_PER_HOUR } from '../utils/constants'
 import { isCongressRunning, isSessionCurrent, isSessionPast, countPastSessions } from '../utils/congressState'
 import SessionRow from './SessionRow'
 import type { ScheduleImportIssue } from '../data/formats/types'
@@ -59,6 +60,11 @@ function SessionList(props: {
   const activeTimeZone = props.timezoneMode === 'schedule' ? props.scheduleTimeZoneName : undefined
   const grouped = useMemo(() => groupByDay(props.sessions, activeTimeZone), [props.sessions, activeTimeZone])
   const formatter = useMemo(() => createTimeFormatter(activeTimeZone), [activeTimeZone])
+  const timeSamples = useMemo(() => {
+    const times = [formatter.format(0)]
+    if (formatter.resolvedOptions().hour12) times.push(formatter.format(12 * MILLISECONDS_PER_HOUR))
+    return times
+  }, [formatter])
   const compact = props.viewMode === 'table'
   const age = props.fetchedAt ? formatAge(props.fetchedAt) : null
   const deviceTimeZone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'unknown'
@@ -119,6 +125,17 @@ function SessionList(props: {
         for (let i = 0; i < limit; i += BATCH_SIZE) {
           batches.push(visible.slice(i, Math.min(i + BATCH_SIZE, limit)))
         }
+        const hasEndTimes = compact && visible.some(s => typeof s.durationMinutes === 'number')
+        const timeSizer = compact && batches.length > 1 && (
+          <div className="sessionTime timeSizer" aria-hidden="true">
+            {congressRunning && <div className="liveIndicatorColumn" />}
+            <div className="time">
+              {timeSamples.map(time => (
+                <div key={time}>{time}{hasEndTimes && <span className="timeRangeEnd">–{time}</span>}</div>
+              ))}
+            </div>
+          </div>
+        )
 
         return (
           <div key={g.dayKey} className="daySection">
@@ -167,6 +184,7 @@ function SessionList(props: {
                 className="sessionBatch"
                 style={{ '--rows': batch.length } as CSSProperties}
               >
+                {timeSizer}
                 {batch.map(s => (
                   <SessionRow
                     key={s.id}
