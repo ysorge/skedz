@@ -20,6 +20,27 @@ export const DEFAULT_FILTERS: Filters = {
   q: '',
 }
 
+// Build the searchable text on first use. A refresh replaces session objects,
+// so the old text can be collected along with the old schedule.
+const searchText = new WeakMap<Session, string>()
+
+function getSearchText(session: Session): string {
+  const cached = searchText.get(session)
+  if (cached !== undefined) return cached
+  const text = [
+    session.title,
+    session.room,
+    session.track,
+    session.type,
+    session.language,
+    session.abstract,
+    session.description,
+    ...(session.speakers ?? []),
+  ].filter(Boolean).join(' ').toLowerCase()
+  searchText.set(session, text)
+  return text
+}
+
 export function applyFilters(sessions: Session[], f: Filters, timeZone?: string): Session[] {
   // Sanitize and limit search query to prevent performance issues
   const q = f.q.trim().toLowerCase().slice(0, MAX_SEARCH_QUERY_LENGTH)
@@ -31,24 +52,7 @@ export function applyFilters(sessions: Session[], f: Filters, timeZone?: string)
     if (f.type !== 'ALL' && (s.type ?? '') !== f.type) return false
     if (f.language !== 'ALL' && (s.language ?? '') !== f.language) return false
 
-    if (q) {
-      const hay = [
-        s.title,
-        s.room,
-        s.track,
-        s.type,
-        s.language,
-        s.abstract,
-        s.description,
-        ...(s.speakers ?? []),
-      ]
-        .filter(Boolean)
-        .join(' ')
-        .toLowerCase()
-      if (!hay.includes(q)) return false
-    }
-
-    return true
+    return !q || getSearchText(s).includes(q)
   })
 }
 

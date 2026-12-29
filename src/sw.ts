@@ -40,8 +40,9 @@ let activeReminders: Array<{
 
 // Listen for messages from the app
 self.addEventListener('message', (event) => {
+  // Apply a waiting update after confirmation or a manual reload.
   if (event.data?.type === 'SKIP_WAITING') {
-    self.skipWaiting()
+    event.waitUntil(self.skipWaiting())
     return
   }
 
@@ -61,7 +62,9 @@ function startReminderCheck() {
   // Clear existing interval
   if (reminderCheckInterval !== null) {
     clearInterval(reminderCheckInterval)
+    reminderCheckInterval = null
   }
+  if (activeReminders.length === 0) return
   
   console.log('[SW] Starting reminder check interval')
   

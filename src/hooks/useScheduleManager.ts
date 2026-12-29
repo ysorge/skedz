@@ -1,20 +1,22 @@
-import { useState, useCallback } from 'react'
+import { startTransition, useState, useCallback } from 'react'
 import type { Session } from '../data/normalizeSchedule'
 import {
   clearActiveKey,
   loadActiveSchedule,
   loadSchedule as loadScheduleFromStorage,
   saveSchedule,
+  setActiveKey,
   makeKeyFromUrl,
   makeKeyFromFile,
   type ScheduleKey,
+  type StoredSchedule,
 } from '../data/storage'
-import { loadUserPreferences } from '../data/userPreferences'
-import { 
+import { loadUserPreferences, type UserPreferences } from '../data/userPreferences'
+import {
   loadScheduleLibrary,
-  getLastActiveScheduleMetadata, 
+  type ScheduleMetadata,
   clearLastActiveSchedule,
-  type ScheduleMetadata 
+  setLastActiveSchedule,
 } from '../data/scheduleLibrary'
 import { resolveAutoReloadMinutes } from './useViewParams'
 import { ensureNotificationPermission } from '../utils/reminders'
@@ -24,6 +26,7 @@ import type { ScheduleImportIssue } from '../data/formats/types'
 
 export type ScheduleData = {
   scheduleKey: ScheduleKey
+  initialPreferences: UserPreferences
   endpointUrl?: string
   sourceLabel?: string
   conferenceTitle?: string
@@ -37,8 +40,24 @@ export type ScheduleData = {
 
 type ScheduleState = {
   data: ScheduleData | null
+  library?: ScheduleMetadata[]
   loading: boolean
   error: string | null
+}
+
+function restoreSchedule(stored: StoredSchedule, initialPreferences: UserPreferences): ScheduleData {
+  const { key, sessions: serialized, ...metadata } = stored
+  const sessions = applyImportFilter(
+    serialized.map(session => ({ ...session, start: new Date(session.start) })),
+    stored.importFilter
+  )
+  return {
+    ...metadata,
+    scheduleKey: key,
+    initialPreferences,
+    sessions,
+    autoReloadMinutes: resolveAutoReloadMinutes(stored.autoReloadMinutes, sessions),
+  }
 }
 
 /**
@@ -55,14 +74,16 @@ export function useScheduleManager() {
   })
 
   const loadSchedule = useCallback(async () => {
-    setState(prev => ({ ...prev, loading: true, error: null }))
     try {
       // First try to load the active schedule
       let stored = await loadActiveSchedule()
+      let library: ScheduleMetadata[] = []
       
       // If no active schedule, try to load the last active from library
       if (!stored || !stored.sessions?.length) {
-        const lastActive = await getLastActiveScheduleMetadata()
+        const { schedules, lastActiveKey } = await loadScheduleLibrary()
+        library = schedules
+        const lastActive = schedules.find(schedule => schedule.key === lastActiveKey)
         if (lastActive?.key) {
           console.log('[useScheduleManager] No active schedule, loading last active from library:', lastActive.key)
           stored = await loadScheduleFromStorage(lastActive.key)
@@ -70,30 +91,10 @@ export function useScheduleManager() {
       }
       
       if (stored?.sessions?.length) {
-        const rawSessions = stored.sessions.map(s => ({ ...s, start: new Date(s.start) }))
-        // Re-apply the stored import boundary defensively, in case sessions
-        // were ever persisted before this was enforced.
-        const sessions = applyImportFilter(rawSessions, stored.importFilter)
-        const autoReloadMinutes = resolveAutoReloadMinutes(stored.autoReloadMinutes, sessions)
-        
-        setState({
-          data: {
-            scheduleKey: stored.key,
-            endpointUrl: stored.endpointUrl,
-            sourceLabel: stored.sourceLabel,
-            conferenceTitle: stored.conferenceTitle,
-            conferenceTimeZoneName: stored.conferenceTimeZoneName,
-            fetchedAt: stored.fetchedAt,
-            sessions,
-            autoReloadMinutes,
-            importFilter: stored.importFilter,
-            importIssues: stored.importIssues,
-          },
-          loading: false,
-          error: null,
-        })
+        const preferences = await loadUserPreferences(stored.key)
+        setState({ data: restoreSchedule(stored, preferences), loading: false, error: null })
       } else {
-        setState({ data: null, loading: false, error: null })
+        setState({ data: null, library, loading: false, error: null })
       }
     } catch (error) {
       console.error('Failed to load schedule:', error)
@@ -103,6 +104,21 @@ export function useScheduleManager() {
         error: error instanceof Error ? error.message : 'Failed to load schedule',
       })
     }
+  }, [])
+
+  const openSchedule = useCallback(async (key: ScheduleKey) => {
+    const [stored, preferences] = await Promise.all([
+      loadScheduleFromStorage(key),
+      loadUserPreferences(key),
+    ])
+    if (!stored?.sessions?.length) throw new Error('Schedule not found or empty')
+
+    const data = restoreSchedule(stored, preferences)
+    // Opening a saved schedule only changes which entry is active.
+    await Promise.all([setActiveKey(key), setLastActiveSchedule(key)])
+    startTransition(() => {
+      setState({ data, loading: false, error: null })
+    })
   }, [])
 
   const saveNewSchedule = useCallback(
@@ -124,12 +140,8 @@ export function useScheduleManager() {
 
         console.log('[useScheduleManager] Saving new schedule with key:', key)
         
-        // Check if this is the first schedule ever
-        const library = await loadScheduleLibrary()
+        const [library, userPrefs] = await Promise.all([loadScheduleLibrary(), loadUserPreferences(key)])
         const isFirstSchedule = library.schedules.length === 0
-        
-        // Load existing user preferences for this schedule key
-        const userPrefs = await loadUserPreferences(key)
         console.log('[useScheduleManager] Existing preferences found:', userPrefs.likedSessionIds.length, 'liked sessions')
 
         // Sessions outside the import boundary are cut off permanently and
@@ -150,21 +162,9 @@ export function useScheduleManager() {
           importIssues: params.importIssues,
         })
 
-        setState({
-          data: {
-            scheduleKey: key,
-            endpointUrl: params.endpointUrl,
-            sourceLabel: params.sourceLabel,
-            conferenceTitle: params.conferenceTitle,
-            conferenceTimeZoneName: params.conferenceTimeZoneName,
-            fetchedAt: params.fetchedAt,
-            sessions,
-            autoReloadMinutes,
-            importFilter: params.importFilter,
-            importIssues: params.importIssues,
-          },
-          loading: false,
-          error: null,
+        const data = { ...params, scheduleKey: key, initialPreferences: userPrefs, sessions, autoReloadMinutes }
+        startTransition(() => {
+          setState({ data, loading: false, error: null })
         })
 
         // Request notification permission for first schedule
@@ -190,6 +190,10 @@ export function useScheduleManager() {
     []
   )
 
+  const setScheduleTitle = useCallback((conferenceTitle: string) => {
+    setState(prev => prev.data ? { ...prev, data: { ...prev.data, conferenceTitle } } : prev)
+  }, [])
+
   const updateSchedule = useCallback(
     async (params: {
       conferenceTitle?: string
@@ -212,9 +216,10 @@ export function useScheduleManager() {
         )
         const conferenceTimeZoneName = params.conferenceTimeZoneName ?? state.data.conferenceTimeZoneName
         const autoReloadMinutes = resolveAutoReloadMinutes(state.data.autoReloadMinutes, sessions)
+        const { scheduleKey } = state.data
 
         await saveSchedule({
-          key: state.data.scheduleKey,
+          key: scheduleKey,
           endpointUrl: state.data.endpointUrl,
           sourceLabel: state.data.sourceLabel,
           conferenceTitle,
@@ -224,20 +229,14 @@ export function useScheduleManager() {
           autoReloadMinutes,
           importFilter: state.data.importFilter,
           importIssues: params.importIssues,
-        })
+        }, { activate: false })
 
-        setState({
-          data: {
-            ...state.data,
-            conferenceTitle,
-            conferenceTimeZoneName,
-            fetchedAt: params.fetchedAt,
-            sessions,
-            autoReloadMinutes,
-            importIssues: params.importIssues,
-          },
-          loading: false,
-          error: null,
+        startTransition(() => {
+          setState(prev => {
+            if (prev.data?.scheduleKey !== scheduleKey) return prev
+            const data = { ...prev.data, ...params, conferenceTitle, conferenceTimeZoneName, sessions }
+            return { data, loading: false, error: null }
+          })
         })
       } catch (error) {
         console.error('Failed to update schedule:', error)
@@ -254,9 +253,8 @@ export function useScheduleManager() {
   const clearSchedule = useCallback(async () => {
     try {
       console.log('[useScheduleManager] Clearing schedule')
-      await clearActiveKey()
-      await clearLastActiveSchedule()
-      setState({ data: null, loading: false, error: null })
+      const [, library] = await Promise.all([clearActiveKey(), clearLastActiveSchedule()])
+      setState({ data: null, library, loading: false, error: null })
     } catch (error) {
       console.error('Failed to clear schedule:', error)
       setState(prev => ({
@@ -273,8 +271,9 @@ export function useScheduleManager() {
       }
 
       try {
+        const { scheduleKey } = state.data
         await saveSchedule({
-          key: state.data.scheduleKey,
+          key: scheduleKey,
           endpointUrl: state.data.endpointUrl,
           sourceLabel: state.data.sourceLabel,
           conferenceTitle: state.data.conferenceTitle,
@@ -283,16 +282,12 @@ export function useScheduleManager() {
           sessions: state.data.sessions.map(s => ({ ...s, start: s.start.toISOString() })),
           autoReloadMinutes,
           importFilter: state.data.importFilter,
-        })
+          importIssues: state.data.importIssues,
+        }, { activate: false })
 
-        setState({
-          data: {
-            ...state.data,
-            autoReloadMinutes,
-          },
-          loading: false,
-          error: null,
-        })
+        setState(prev => prev.data?.scheduleKey === scheduleKey
+          ? { ...prev, data: { ...prev.data, autoReloadMinutes }, error: null }
+          : prev)
       } catch (error) {
         console.error('Failed to update auto reload minutes:', error)
         setState(prev => ({
@@ -307,10 +302,13 @@ export function useScheduleManager() {
 
   return {
     scheduleData: state.data,
+    library: state.library,
     loading: state.loading,
     error: state.error,
     loadSchedule,
+    openSchedule,
     saveNewSchedule,
+    setScheduleTitle,
     updateSchedule,
     updateAutoReloadMinutes,
     clearSchedule,

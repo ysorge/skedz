@@ -134,8 +134,8 @@ class FormatRegistry {
       }
       
       return null
-    } catch (err) {
-      console.error('Failed to detect schedule format from URL:', url, err)
+    } catch {
+      // The URL can be incomplete while the user is typing.
       return null
     }
   }

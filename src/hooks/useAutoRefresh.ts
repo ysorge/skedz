@@ -1,5 +1,6 @@
-import { useState, useEffect, useCallback, useRef } from 'react'
+import { startTransition, useState, useEffect, useLayoutEffect, useCallback, useRef } from 'react'
 import { fetchAndParseSchedule } from '../data/fetchSchedule'
+import type { Session } from '../data/normalizeSchedule'
 import { MILLISECONDS_PER_MINUTE, MIN_AUTO_RELOAD_MINUTES } from '../utils/constants'
 import { applyImportFilter, type ImportFilter } from '../utils/importParams'
 import type { ScheduleImportIssue } from '../data/formats/types'
@@ -19,7 +20,7 @@ export function useAutoRefresh(
   onRefreshSuccess: (data: {
     conferenceTitle?: string
     conferenceTimeZoneName?: string
-    sessions: any[]
+    sessions: Session[]
     fetchedAt: string
     importIssues?: ScheduleImportIssue[]
   }) => Promise<void>,
@@ -31,8 +32,17 @@ export function useAutoRefresh(
     error: null,
   })
 
-  const timerRef = useRef<number | null>(null)
+  const request = useRef<AbortController | null>(null)
   const onRefreshSuccessRef = useRef(onRefreshSuccess)
+
+  // A slow response must never be applied to the next schedule.
+  useLayoutEffect(() => {
+    setRefreshState(prev => prev.lastAttemptAt || prev.error ? { busy: false, error: null } : prev)
+    return () => {
+      request.current?.abort()
+      request.current = null
+    }
+  }, [endpointUrl])
 
   useEffect(() => {
     onRefreshSuccessRef.current = onRefreshSuccess
@@ -48,16 +58,19 @@ export function useAutoRefresh(
         return
       }
 
-      if (refreshState.busy) return
-
+      if (request.current) return
+      const controller = new AbortController()
+      request.current = controller
       setRefreshState({ busy: true, error: null, lastAttemptAt: new Date().toISOString() })
 
       try {
         const result = await fetchAndParseSchedule(
           endpointUrl,
           undefined,
-          { timeZone: scheduleTimeZoneName }
+          { timeZone: scheduleTimeZoneName },
+          controller.signal
         )
+        if (controller.signal.aborted) return
         if (result.requiresTimeZoneForParsing && !scheduleTimeZoneName) {
           throw new Error(
             'The refreshed source contains local times but this older saved schedule has no event time zone. Re-import it once and select the event time zone.'
@@ -77,41 +90,32 @@ export function useAutoRefresh(
           importIssues: result.importIssues,
         })
 
-        setRefreshState({
-          busy: false,
-          error: null,
-          lastAttemptAt: new Date().toISOString(),
+        if (controller.signal.aborted) return
+        startTransition(() => {
+          setRefreshState({ busy: false, error: null, lastAttemptAt: new Date().toISOString() })
         })
       } catch (error) {
+        if (controller.signal.aborted) return
         const errorMessage = error instanceof Error ? error.message : String(error)
         setRefreshState({
           busy: false,
           error: `${reason === 'auto' ? 'Auto refresh' : 'Refresh'} failed: ${errorMessage}`,
           lastAttemptAt: new Date().toISOString(),
         })
+      } finally {
+        if (request.current === controller) request.current = null
       }
     },
-    [endpointUrl, refreshState.busy, importFilter, scheduleTimeZoneName]
+    [endpointUrl, importFilter, scheduleTimeZoneName]
   )
 
   // Set up auto-refresh timer
   useEffect(() => {
-    if (timerRef.current) {
-      window.clearInterval(timerRef.current)
-      timerRef.current = null
-    }
-
     if (!endpointUrl || autoReloadMinutes === null) return
 
     const ms = Math.max(MIN_AUTO_RELOAD_MINUTES, autoReloadMinutes) * MILLISECONDS_PER_MINUTE
-    timerRef.current = window.setInterval(() => refreshNow('auto'), ms)
-
-    return () => {
-      if (timerRef.current) {
-        window.clearInterval(timerRef.current)
-        timerRef.current = null
-      }
-    }
+    const timer = window.setInterval(() => refreshNow('auto'), ms)
+    return () => window.clearInterval(timer)
   }, [endpointUrl, autoReloadMinutes, refreshNow])
 
   const manualRefresh = useCallback(() => {

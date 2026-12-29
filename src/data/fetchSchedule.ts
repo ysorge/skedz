@@ -1,13 +1,15 @@
 import type { Session } from './normalizeSchedule'
 import type { ScheduleFormat, ScheduleParseOptions } from './formats/types'
 import type { ScheduleImportIssue } from './formats/types'
-import { parseSchedule, formatRegistry } from './formats/registry'
+import { formatRegistry } from './formats/registry'
+import { parseInBackground } from './formats/parseInBackground'
 import { canonicalScheduleToAppFormat } from './formatConverter'
 
 export async function fetchAndParseSchedule(
   url: string,
   format?: ScheduleFormat,
-  options?: ScheduleParseOptions
+  options?: ScheduleParseOptions,
+  signal?: AbortSignal
 ): Promise<{
   sessions: Session[]
   conferenceTitle?: string
@@ -17,7 +19,8 @@ export async function fetchAndParseSchedule(
   sourceContent: string
   format: ScheduleFormat
 }> {
-  const res = await fetch(url, { 
+  const res = await fetch(url, {
+    signal,
     headers: { 
       Accept: 'application/json, application/xml, text/xml, text/calendar, */*' 
     } 
@@ -46,7 +49,7 @@ export async function fetchAndParseSchedule(
   }
 
   // Parse using the format system
-  const canonical = await parseSchedule(content, detectedFormat, options)
+  const canonical = await parseInBackground(content, detectedFormat, options)
   
   if (canonical.sessions.length === 0) {
     const firstIssue = canonical.importIssues?.[0]

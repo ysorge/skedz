@@ -14,10 +14,19 @@ export function formatAge(iso: string | undefined): string {
   return `${d}d ago`
 }
 
-export function formatRange(start: Date, durationMinutes?: number): { from: string; to: string | null } {
-  const from = start.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
-  if (typeof durationMinutes !== 'number') return { from, to: null }
-  const end = new Date(start.getTime() + durationMinutes * 60_000)
-  const to = end.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+export function createTimeFormatter(timeZone?: string): Intl.DateTimeFormat {
+  const options = { hour: '2-digit', minute: '2-digit' } as const
+  try {
+    return new Intl.DateTimeFormat(undefined, { ...options, timeZone })
+  } catch {
+    return new Intl.DateTimeFormat(undefined, options)
+  }
+}
+
+export function formatRange(start: Date, durationMinutes?: number, formatter = createTimeFormatter()) {
+  const from = formatter.format(start)
+  const to = typeof durationMinutes === 'number'
+    ? formatter.format(start.getTime() + durationMinutes * 60_000)
+    : null
   return { from, to }
 }

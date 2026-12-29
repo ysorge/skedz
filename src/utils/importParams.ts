@@ -62,13 +62,19 @@ export function sanitizeImportTitle(raw: string | null | undefined): string | un
   return cleaned || undefined
 }
 
+// A schedule usually repeats the same zone for every start and end time.
+let lastZone: { value: string; canonical: string } | undefined
+
 /** Validate and canonicalize an IANA time-zone identifier. */
 export function canonicalizeTimeZone(raw: string | null | undefined): string | undefined {
   const value = raw?.trim()
   if (!value || value.length > 100) return undefined
+  if (lastZone?.value === value) return lastZone.canonical
 
   try {
-    return new Intl.DateTimeFormat('en-US', { timeZone: value }).resolvedOptions().timeZone
+    const canonical = new Intl.DateTimeFormat('en-US', { timeZone: value }).resolvedOptions().timeZone
+    lastZone = { value, canonical }
+    return canonical
   } catch {
     return undefined
   }
@@ -144,7 +150,10 @@ function parseWallClock(value: string): WallClock | undefined {
   return isValidWallClock(parts) ? parts : undefined
 }
 
-function wallClockInTimeZone(date: Date, timeZone: string): Omit<WallClock, 'millisecond'> {
+let lastWallClock: { timeZone: string; formatter: Intl.DateTimeFormat } | undefined
+
+function wallClockFormatter(timeZone: string) {
+  if (lastWallClock?.timeZone === timeZone) return lastWallClock.formatter
   const formatter = new Intl.DateTimeFormat('en-US', {
     timeZone,
     calendar: 'gregory',
@@ -157,6 +166,12 @@ function wallClockInTimeZone(date: Date, timeZone: string): Omit<WallClock, 'mil
     minute: '2-digit',
     second: '2-digit',
   })
+  lastWallClock = { timeZone, formatter }
+  return formatter
+}
+
+function wallClockInTimeZone(date: Date, timeZone: string): Omit<WallClock, 'millisecond'> {
+  const formatter = wallClockFormatter(timeZone)
   const values = Object.fromEntries(
     formatter.formatToParts(date)
       .filter(part => part.type !== 'literal')
