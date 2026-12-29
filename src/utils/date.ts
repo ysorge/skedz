@@ -11,12 +11,20 @@ export function formatTimeInTimeZone(d: Date, timeZone?: string): string {
   }
 }
 
+// Grouping and filtering visit every session in the same time zone.
+let dayFormatter: { timeZone: string; formatter: Intl.DateTimeFormat } | undefined
+
 export function getDayKeyInTimeZone(d: Date, timeZone?: string): string {
-  const tz = timeZone
+  if (!timeZone) return localDayKey(d)
   try {
-    const fmt = new Intl.DateTimeFormat('en-CA', { timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit' })
+    if (dayFormatter?.timeZone !== timeZone) {
+      dayFormatter = {
+        timeZone,
+        formatter: new Intl.DateTimeFormat('en-CA', { timeZone, year: 'numeric', month: '2-digit', day: '2-digit' }),
+      }
+    }
     // en-CA yields YYYY-MM-DD in most engines, but we still use parts to be safe.
-    const parts = fmt.formatToParts(d)
+    const parts = dayFormatter.formatter.formatToParts(d)
     const y = parts.find(p => p.type === 'year')?.value ?? ''
     const m = parts.find(p => p.type === 'month')?.value ?? ''
     const da = parts.find(p => p.type === 'day')?.value ?? ''
@@ -24,7 +32,10 @@ export function getDayKeyInTimeZone(d: Date, timeZone?: string): string {
   } catch {
     // fallthrough
   }
-  // device-local fallback
+  return localDayKey(d)
+}
+
+function localDayKey(d: Date): string {
   const y = d.getFullYear()
   const m = String(d.getMonth() + 1).padStart(2, '0')
   const da = String(d.getDate()).padStart(2, '0')

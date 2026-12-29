@@ -70,15 +70,11 @@ export async function loadSchedule(key: ScheduleKey): Promise<StoredSchedule | u
   }
 }
 
-export async function saveSchedule(data: StoredSchedule): Promise<void> {
+export async function saveSchedule(data: StoredSchedule, { activate = true } = {}): Promise<void> {
   try {
-    const idx = await loadIndex()
-    if (!idx.keys.includes(data.key)) idx.keys = [...idx.keys, data.key]
-    idx.activeKey = data.key
-    
-    // Save schedule data
     await set(scheduleStorageKey(data.key), data)
-    await saveIndex(idx)
+    // Refreshing or changing preferences must not navigate back to a schedule.
+    if (activate) await setActiveKey(data.key)
     
     // Add/update in library with metadata
     await addOrUpdateScheduleInLibrary({
@@ -91,8 +87,7 @@ export async function saveSchedule(data: StoredSchedule): Promise<void> {
       sessionCount: data.sessions.length,
     })
     
-    // Set as last active
-    await setLastActiveSchedule(data.key)
+    if (activate) await setLastActiveSchedule(data.key)
   } catch (error) {
     console.error('Failed to save schedule:', error)
     if (error instanceof DOMException && error.name === 'QuotaExceededError') {

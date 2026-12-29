@@ -10,6 +10,16 @@ marked.setOptions({
   gfm: true,      // GitHub flavored Markdown
 })
 
+// Open links outside the PWA and prevent the opened page from accessing the
+// Skedz window. Running this as a DOMPurify hook also covers safe links that
+// were supplied as HTML instead of Markdown syntax.
+DOMPurify.addHook('afterSanitizeAttributes', currentNode => {
+  if (currentNode.tagName.toLowerCase() !== 'a' || !currentNode.hasAttribute('href')) return
+
+  currentNode.setAttribute('target', '_blank')
+  currentNode.setAttribute('rel', 'noopener noreferrer')
+})
+
 /**
  * Parse Markdown to sanitized HTML.
  * Handles both Markdown and plain HTML input safely.

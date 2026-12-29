@@ -10,25 +10,9 @@ declare const self: ServiceWorkerGlobalScope
 precacheAndRoute(self.__WB_MANIFEST)
 cleanupOutdatedCaches()
 
-// Immediate activation of new service worker
-self.addEventListener('install', (event) => {
-  console.log('[SW] Installing new service worker')
-  self.skipWaiting()
-})
-
+// A new version waits until the user confirms the update (see main.tsx)
 self.addEventListener('activate', (event) => {
-  console.log('[SW] Activating new service worker')
-  event.waitUntil(
-    self.clients.claim().then(() => {
-      console.log('[SW] Claiming all clients')
-      return self.clients.matchAll({ type: 'window' }).then(clients => {
-        clients.forEach(client => {
-          console.log('[SW] Reloading client:', client.url)
-          client.postMessage({ type: 'SW_UPDATED' })
-        })
-      })
-    })
-  )
+  event.waitUntil(self.clients.claim())
 })
 
 // Runtime caching for schedule JSON
@@ -56,6 +40,12 @@ let activeReminders: Array<{
 
 // Listen for messages from the app
 self.addEventListener('message', (event) => {
+  // Apply a waiting update after confirmation or a manual reload.
+  if (event.data?.type === 'SKIP_WAITING') {
+    event.waitUntil(self.skipWaiting())
+    return
+  }
+
   if (event.data && event.data.type === 'SCHEDULE_REMINDERS') {
     const { reminders } = event.data
     console.log('[SW] Received reminders to schedule:', reminders.length)
@@ -72,7 +62,9 @@ function startReminderCheck() {
   // Clear existing interval
   if (reminderCheckInterval !== null) {
     clearInterval(reminderCheckInterval)
+    reminderCheckInterval = null
   }
+  if (activeReminders.length === 0) return
   
   console.log('[SW] Starting reminder check interval')
   

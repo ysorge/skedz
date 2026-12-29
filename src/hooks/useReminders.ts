@@ -1,18 +1,18 @@
-import { useState, useEffect, useCallback, useRef } from 'react'
-import { loadUserPreferences, updateReminderSettings } from '../data/userPreferences'
+import { useState, useEffect, useCallback } from 'react'
+import { updateReminderSettings } from '../data/userPreferences'
 import {
   cancelScheduled,
   ensureNotificationPermission,
   scheduleReminders,
-  type ScheduledHandle,
+  type ReminderSettings,
 } from '../utils/reminders'
+import { MAX_REMINDER_ADVANCE_HOURS, MILLISECONDS_PER_DAY } from '../utils/constants'
 import type { ScheduleKey } from '../data/storage'
 import type { Session } from '../data/normalizeSchedule'
 
-export type ReminderSettings = {
-  enabled: boolean
-  offsetMinutes: 0 | 10
-}
+export type { ReminderSettings } from '../utils/reminders'
+
+const DEFAULT_SETTINGS: ReminderSettings = { enabled: true, offsetMinutes: 10 }
 
 /**
  * Custom hook for managing session reminders.
@@ -21,14 +21,11 @@ export type ReminderSettings = {
 export function useReminders(
   scheduleKey: ScheduleKey | undefined,
   likedSessions: Session[],
-  sessions: Session[] | null
+  initialSettings: ReminderSettings = DEFAULT_SETTINGS
 ) {
-  const [reminderSettings, setReminderSettings] = useState<ReminderSettings>({
-    enabled: true, 
-    offsetMinutes: 10, 
-  })
+  const [editedSettings, setEditedSettings] = useState<ReminderSettings | null>(null)
+  const reminderSettings = editedSettings ?? initialSettings
   const [reminderStatusText, setReminderStatusText] = useState<string | undefined>(undefined)
-  const reminderHandlesRef = useRef<ScheduledHandle[]>([])
 
   const notificationSupport = {
     supported: typeof window !== 'undefined' && 'Notification' in window,
@@ -38,85 +35,65 @@ export function useReminders(
         : ('unsupported' as const),
   }
 
-  // Load reminder settings when schedule key changes
   useEffect(() => {
-    if (!scheduleKey) {
-      setReminderSettings({ enabled: true, offsetMinutes: 10 }) 
-      setReminderStatusText(undefined)
-      return
-    }
-
-    let cancelled = false
-
-    loadUserPreferences(scheduleKey).then(prefs => {
-      if (!cancelled) {
-        setReminderSettings(prefs.reminderSettings)
-      }
-    })
-
-    return () => {
-      cancelled = true
-    }
+    setEditedSettings(null)
+    setReminderStatusText(undefined)
   }, [scheduleKey])
 
-  // Clean up reminders on unmount
   useEffect(() => {
-    return () => {
-      cancelScheduled(reminderHandlesRef.current)
-      reminderHandlesRef.current = []
-    }
-  }, [])
-
-  // Schedule reminders when settings or liked sessions change
-  useEffect(() => {
-    cancelScheduled(reminderHandlesRef.current)
-    reminderHandlesRef.current = []
     setReminderStatusText(undefined)
 
-    if (!sessions) return
-    if (!notificationSupport.supported) return
-    if (Notification.permission !== 'granted') return
-    if (!reminderSettings.enabled) return
-    if (likedSessions.length === 0) return
+    if (notificationSupport.permission !== 'granted' || !reminderSettings.enabled || likedSessions.length === 0) return
 
-    console.log('[useReminders] Scheduling reminders effect triggered')
-    const { handles, skipped } = scheduleReminders({
-      likedSessions,
-      settings: reminderSettings,
-    })
+    const timers = new Map<Session, number>()
+    let recheck: number | undefined
 
-    reminderHandlesRef.current = handles
-    setReminderStatusText(
-      `Scheduled ${handles.length} reminder(s).${
-        skipped ? ` (${skipped} skipped: already started or >24h away.)` : ''
-      } Keep app running in background.`
-    )
+    function schedule() {
+      if (Notification.permission !== 'granted') {
+        setReminderStatusText('Notifications are not enabled.')
+        return
+      }
+      const plan = scheduleReminders({ likedSessions, settings: reminderSettings, timers })
+      setReminderStatusText(
+        `Scheduled ${plan.scheduled} reminder(s).${
+          plan.skipped ? ` (${plan.skipped} skipped: already started or >${MAX_REMINDER_ADVANCE_HOURS}h away.)` : ''
+        } Keep app running in background.`
+      )
 
-    return () => cancelScheduled(handles)
-  }, [likedSessions, reminderSettings.enabled, reminderSettings.offsetMinutes, notificationSupport.supported])
+      // Only wake up when another reminder enters the window. Bound long
+      // waits so schedules months in the future cannot overflow setTimeout.
+      if (plan.nextCheckAt !== undefined) {
+        const delay = Math.min(plan.nextCheckAt - Date.now(), MILLISECONDS_PER_DAY)
+        recheck = window.setTimeout(schedule, Math.max(0, delay))
+      }
+    }
 
-  // Persist reminder settings when they change
-  useEffect(() => {
-    if (!scheduleKey || !sessions) return
+    schedule()
+    return () => {
+      window.clearTimeout(recheck)
+      cancelScheduled(timers)
+    }
+  }, [likedSessions, reminderSettings, notificationSupport.permission])
 
-    updateReminderSettings(scheduleKey, reminderSettings).catch(error => {
+  const updateSettings = useCallback((updates: Partial<ReminderSettings>) => {
+    if (!scheduleKey) return
+    const next = { ...reminderSettings, ...updates }
+    setEditedSettings(next)
+    updateReminderSettings(scheduleKey, next).catch(error => {
       console.error('Failed to save reminder settings:', error)
     })
-  }, [scheduleKey, sessions, reminderSettings])
+  }, [scheduleKey, reminderSettings])
 
   const requestPermission = useCallback(async () => {
     const result = await ensureNotificationPermission()
     if (result !== 'granted') {
-      setReminderSettings(prev => ({ ...prev, enabled: false }))
+      updateSettings({ enabled: false })
       setReminderStatusText('Notifications are not enabled.')
     } else {
+      if (!reminderSettings.enabled) updateSettings({ enabled: true })
       setReminderStatusText('Notifications enabled. Keep the app open for reminders to fire.')
     }
-  }, [])
-
-  const updateSettings = useCallback((updates: Partial<ReminderSettings>) => {
-    setReminderSettings(prev => ({ ...prev, ...updates }))
-  }, [])
+  }, [reminderSettings.enabled, updateSettings])
 
   return {
     reminderSettings,
