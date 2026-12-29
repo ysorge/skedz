@@ -5,7 +5,6 @@ import {
   ensureNotificationPermission,
   scheduleReminders,
   type ReminderSettings,
-  type ScheduledHandle,
 } from '../utils/reminders'
 import { MAX_REMINDER_ADVANCE_HOURS, MILLISECONDS_PER_DAY } from '../utils/constants'
 import type { ScheduleKey } from '../data/storage'
@@ -46,20 +45,17 @@ export function useReminders(
 
     if (notificationSupport.permission !== 'granted' || !reminderSettings.enabled || likedSessions.length === 0) return
 
-    let handles: ScheduledHandle[] = []
+    const timers = new Map<Session, number>()
     let recheck: number | undefined
 
     function schedule() {
-      // The next plan replaces the worker's entire list in one message.
-      cancelScheduled(handles, { clearWorker: false })
       if (Notification.permission !== 'granted') {
         setReminderStatusText('Notifications are not enabled.')
         return
       }
-      const plan = scheduleReminders({ likedSessions, settings: reminderSettings })
-      handles = plan.handles
+      const plan = scheduleReminders({ likedSessions, settings: reminderSettings, timers })
       setReminderStatusText(
-        `Scheduled ${handles.length} reminder(s).${
+        `Scheduled ${plan.scheduled} reminder(s).${
           plan.skipped ? ` (${plan.skipped} skipped: already started or >${MAX_REMINDER_ADVANCE_HOURS}h away.)` : ''
         } Keep app running in background.`
       )
@@ -75,7 +71,7 @@ export function useReminders(
     schedule()
     return () => {
       window.clearTimeout(recheck)
-      cancelScheduled(handles)
+      cancelScheduled(timers)
     }
   }, [likedSessions, reminderSettings, notificationSupport.permission])
 

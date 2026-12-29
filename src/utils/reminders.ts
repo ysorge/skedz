@@ -9,8 +9,6 @@ export type ReminderSettings = {
   offsetMinutes: ReminderOffset
 }
 
-export type ScheduledHandle = { id: string; timeoutId: number }
-
 export async function ensureNotificationPermission(): Promise<'granted' | 'denied' | 'default'> {
   if (!('Notification' in window)) return 'denied'
   if (Notification.permission === 'granted') return 'granted'
@@ -45,9 +43,9 @@ export function computeFireTime(session: Session, offsetMinutes: number): number
 export function scheduleReminders(opts: {
   likedSessions: Session[]
   settings: ReminderSettings
-}): { handles: ScheduledHandle[]; skipped: number; nextCheckAt?: number } {
-  const handles: ScheduledHandle[] = []
-  if (!opts.settings.enabled) return { handles, skipped: 0 }
+  timers: Map<Session, number>
+}): { scheduled: number; skipped: number; nextCheckAt?: number } {
+  if (!opts.settings.enabled) return { scheduled: 0, skipped: 0 }
 
   const now = Date.now()
   const windowMs = MAX_REMINDER_ADVANCE_HOURS * MILLISECONDS_PER_HOUR
@@ -71,19 +69,22 @@ export function scheduleReminders(opts: {
     const body = session.room ? `${when} • ${session.room}` : when
     reminders.push({ sessionId: session.id, title, body, fireAt: new Date(fireAt).toISOString() })
 
+    // A recheck can run before overdue callbacks when a suspended tab resumes.
+    // Keep existing timers and add only sessions newly inside the window.
+    if (opts.timers.has(session)) continue
     const timeoutId = window.setTimeout(() => {
+      opts.timers.delete(session)
       void showReminderNotification(title, body, session.id)
     }, Math.max(0, fireAt - Date.now()))
-    handles.push({ id: session.id, timeoutId })
+    opts.timers.set(session, timeoutId)
   }
 
   navigator.serviceWorker?.controller?.postMessage({ type: 'SCHEDULE_REMINDERS', reminders })
-  return { handles, skipped: opts.likedSessions.length - handles.length, nextCheckAt }
+  return { scheduled: reminders.length, skipped: opts.likedSessions.length - reminders.length, nextCheckAt }
 }
 
-export function cancelScheduled(handles: ScheduledHandle[], { clearWorker = true } = {}) {
-  for (const h of handles) window.clearTimeout(h.timeoutId)
-  if (clearWorker && handles.length) {
-    navigator.serviceWorker?.controller?.postMessage({ type: 'SCHEDULE_REMINDERS', reminders: [] })
-  }
+export function cancelScheduled(timers: Map<Session, number>) {
+  for (const timeoutId of timers.values()) window.clearTimeout(timeoutId)
+  timers.clear()
+  navigator.serviceWorker?.controller?.postMessage({ type: 'SCHEDULE_REMINDERS', reminders: [] })
 }
